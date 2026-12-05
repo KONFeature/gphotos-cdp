@@ -206,3 +206,12 @@ Observed in December 2026 on a shared album opened through the page's own UI pat
   `video-downloads.googleusercontent.com/<token>`, announced as `Photos.zip` with a still (.jpg) and a video
   (.mov), the zip entries dated at the capture instant.
 - The share key is `Z5xsfc` album row `[11]{72930366}[5]` (`gpweb.Album.AuthKey`).
+
+## HEIC photos and live photos of the library (Shift+D, observed December 2026)
+
+- A Samsung HEIC (`20250214_143848.heic` in `fDcn4b`): the page's Download announces `20250214_143848.jpg` (a JPEG, smaller than the
+  HEIC) from `photos.fife.usercontent.google.com/pw/<token>=s0-d-I?authuser=0`. The mirror of the stock tool holds no `.heic` either.
+  The engine's `VrseUb[1]` download announces the same name, so nothing better is served: the name is checked by stem only.
+- An iPhone live photo (`IMG_1458.HEIC`): `video-downloads.googleusercontent.com/<token>?authuser=0`, announced `Photos.zip`, holding
+  `IMG_1458.jpg` and `IMG_1458.mov`.
+- No rpc besides the usual `VrseUb` (`[key,null,null,1,null,null,null,[1]]`) is sent around the download.

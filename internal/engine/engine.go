@@ -705,7 +705,7 @@ func isRunLevel(ctx context.Context, err error) bool {
 		errors.Is(err, syscall.ENOSPC)
 }
 
-var errUnsupportedZip = errors.New("unexpected zip download (motion photos are not supported by the api engine)")
+var errUnsupportedZip = errors.New("unexpected zip download")
 
 // processItem downloads every file of one item and publishes them, then
 // writes the sidecar, only once all of them are complete. On failure nothing
@@ -784,7 +784,7 @@ func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
 	for _, t := range targets {
 		if t.IsArchive != archive || (archive && len(targets) != 1) {
 			discardAll()
-			return 0, errors.New("a zip download is only supported as the single file of an item")
+			return 0, fmt.Errorf("%w: a zip is only supported as the single file of an item", errUnsupportedZip)
 		}
 	}
 	var names []string
@@ -816,6 +816,9 @@ func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
 		discardAll() // the zip itself is not kept
 		if err != nil {
 			return 0, err
+		}
+		if !hasStem(names, targets[0].FileName) {
+			return 0, fmt.Errorf("%w: no file named like %q in the zip (found %s)", errBadArchive, targets[0].FileName, strings.Join(names, ", "))
 		}
 	} else {
 		for i, r := range results {

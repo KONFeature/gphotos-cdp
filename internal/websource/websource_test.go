@@ -83,6 +83,9 @@ func (f *fakeTransport) Post(_ context.Context, _, body string) (int, string, er
 			item[0], item[1], item[13], item[15] = key, thumb, strings.Contains(key, "ARCHIVED"), map[string]any{"163238866": []any{false}}
 			p := make([]any, 14)
 			p[0], p[1], p[7] = item, "https://lh3.googleusercontent.com/pw/"+key+"=s0-d-I", "https://lh3.google.com/pwu/ORIG"+key
+			if strings.Contains(key, "LIVE") { // a live photo: the page's download is a zip
+				p[1] = "https://video-downloads.googleusercontent.com/" + key
+			}
 			payload = p
 		case gpweb.RPCVideoURL:
 			f.videoReq++
@@ -369,5 +372,39 @@ func TestShareTargetHelpers(t *testing.T) {
 		if got := fileExt(in); got != want {
 			t.Errorf("%s: %q", in, got)
 		}
+	}
+}
+
+func TestLibraryHEICAndLivePhotosAreMarkedLikeThePageServesThem(t *testing.T) {
+	s := newSource(&fakeTransport{})
+	items := []engine.Item{
+		{Key: "AF1QipTESTsamsung", FileName: "20250214_143848.heic"},
+		{Key: "AF1QipTESTplainjpg", FileName: "20250214_143849.jpg"},
+		{Key: "AF1QipTESTpng", FileName: "shot.png"},
+		{Key: "AF1QipTESTLIVEplain", FileName: "IMG_1458.HEIC"},
+		{Key: "AF1QipTESTLIVEEDITED", FileName: "IMG_1459.HEIC"},
+		{Key: "AF1QipTESTEDITEDheic", FileName: "IMG_1460.HEIC"},
+	}
+	got, err := s.DownloadTargets(context.Background(), items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := got["AF1QipTESTsamsung"]; len(g) != 1 || !g[0].Loose || g[0].IsArchive {
+		t.Errorf("heic: %+v", g)
+	}
+	for _, k := range []string{"AF1QipTESTplainjpg", "AF1QipTESTpng"} {
+		if g := got[k]; len(g) != 1 || g[0].Loose || g[0].IsArchive {
+			t.Errorf("%s must stay strict: %+v", k, g)
+		}
+	}
+	if g := got["AF1QipTESTLIVEplain"]; len(g) != 1 || !g[0].IsArchive || g[0].Loose || strings.Contains(g[0].URL, "authuser") {
+		t.Errorf("live photo: %+v", g)
+	}
+	if g := got["AF1QipTESTLIVEEDITED"]; len(g) != 2 || !g[0].IsArchive || !g[0].IsEdited || g[1].IsArchive || !g[1].IsOriginal {
+		t.Errorf("edited live photo: %+v", g)
+	}
+	// the original of an edited item is not a conversion that was observed: strict
+	if g := got["AF1QipTESTEDITEDheic"]; len(g) != 2 || !g[0].Loose || g[1].Loose || !g[1].IsOriginal {
+		t.Errorf("edited heic: %+v", g)
 	}
 }

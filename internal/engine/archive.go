@@ -95,3 +95,30 @@ func extractEntry(f *zip.File, dst string, mtime time.Time) error {
 	}
 	return os.Chtimes(dst, mtime, mtime)
 }
+
+// hasStem reports whether one of names has the same name without extension as expected
+// (NFC; a character Chrome could not keep may be '_'): the zip belongs to the item.
+func hasStem(names []string, expected string) bool {
+	stem := func(s string) []rune {
+		s = norm.NFC.String(s)
+		return []rune(strings.TrimSuffix(s, filepath.Ext(s)))
+	}
+	want := stem(expected)
+	for _, n := range names {
+		got := stem(n)
+		if len(got) != len(want) {
+			continue
+		}
+		ok := true
+		for i := range want {
+			if want[i] != got[i] && got[i] != '_' {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}

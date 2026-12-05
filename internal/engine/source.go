@@ -98,9 +98,9 @@ type Target struct {
 	// video); its entries are extracted into the item's directory. The size is not
 	// known in advance and Chrome announces "Photos.zip".
 	IsArchive bool
-	// Loose: the served file may be a conversion of the original (another extension
-	// and size), so only the name without its extension is checked. Used for the
-	// photos of other people's shared albums.
+	// Loose: the served file is a conversion of the original (a HEIC served as a jpeg:
+	// another extension and size), so only the name without its extension is checked
+	// and the size is not.
 	Loose bool
 	// Resolve, when URL is empty, returns the URL at the last moment: the
 	// worker calls it right before the download (video URLs are short-lived and

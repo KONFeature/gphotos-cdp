@@ -219,34 +219,41 @@ func (s *Source) DownloadTargets(ctx context.Context, items []engine.Item) (map[
 		if in.IsVideo {
 			return nil, fmt.Errorf("item %s is listed as a photo but is a video", key)
 		}
+		first := classify(engine.Target{URL: in.DownloadURL, FileName: it.FileName, IsEdited: in.Edited, Archived: in.Archived})
 		if in.Edited {
 			out[key] = []engine.Target{
-				{URL: in.DownloadURL, FileName: it.FileName, IsEdited: true, Archived: in.Archived},
+				first,
 				{URL: in.OriginalURL, FileName: it.FileName, IsOriginal: true, Archived: in.Archived},
 			}
 		} else {
-			out[key] = []engine.Target{{URL: in.DownloadURL, FileName: it.FileName, Archived: in.Archived}}
+			out[key] = []engine.Target{first}
 		}
 	}
 	return out, nil
 }
 
-// archiveHost serves the zips of motion photos (and videos).
+// archiveHost serves the zips of motion photos.
 const archiveHost = "video-downloads.googleusercontent.com"
 
 // shareTarget is the download of a photo of a shared album, as the page starts it: the URL
-// of the share-link lookup with authuser=0. A video-downloads URL on a photo is the zip of
-// a motion photo. Google may convert the original (HEIC...), so only a plain jpeg is
-// checked by size and extension.
+// of the share-link lookup with authuser=0.
 func shareTarget(it engine.Item, in gpweb.Info) engine.Target {
-	t := engine.Target{URL: withAuthUser(in.DownloadURL), FileName: it.FileName}
-	if u, err := url.Parse(in.DownloadURL); err == nil && strings.EqualFold(u.Hostname(), archiveHost) {
+	return classify(engine.Target{URL: withAuthUser(in.DownloadURL), FileName: it.FileName})
+}
+
+// classify marks what Google does to the file of a photo, as observed through the page's
+// own Download (Shift+D) of library and shared-album photos:
+//   - a motion photo (iPhone live photo) comes as a zip from the video-downloads host;
+//   - a HEIC original (Samsung, iPhone) comes converted to a jpeg of the same name stem.
+//
+// Everything else keeps the exact name and, when the size is known, the exact size.
+func classify(t engine.Target) engine.Target {
+	if u, err := url.Parse(t.URL); err == nil && strings.EqualFold(u.Hostname(), archiveHost) {
 		t.IsArchive = true
 		return t
 	}
-	switch strings.ToLower(fileExt(it.FileName)) {
-	case ".jpg", ".jpeg":
-	default:
+	switch strings.ToLower(fileExt(t.FileName)) {
+	case ".heic", ".heif":
 		t.Loose = true
 	}
 	return t

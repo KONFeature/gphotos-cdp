@@ -47,6 +47,11 @@ back to the per-item `dom` engine for the whole run if the api cannot be used.
   a still and a video, which is extracted into the item's folder. If an album-only
   photo cannot be resolved (no share key, or the server refuses) it fails like any
   other item and is also counted as `album_unfetchable` in the summary.
+  A live (motion) photo, in the library or in an album, comes as a zip of a still and
+  a video: both are extracted into the item's folder (the zip is not kept). A HEIC photo
+  is served by Google as a jpeg of the same name: it is saved under the announced `.jpg`
+  name, as the page's own download does. An edited live photo is not supported and fails
+  the item (not counted in the failure streak).
   Archived items are skipped like the stock tool does unless `-archived` is given.
 - `-list` and `-albums` print JSON lines (items / albums) and download nothing. Items
   carry `dedup_key`; `-list -album KEY -resolve` also lists the library (slow) and adds
