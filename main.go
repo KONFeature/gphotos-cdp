@@ -104,6 +104,10 @@ var errNavigateAborted = errors.New("navigate aborted")
 var errUnexpectedDownload = errors.New("unexpected download")
 var errCouldNotLoadPhoto = errors.New("photo page failed to load within timeout")
 var errSignedOut = errors.New("login failed: signed out of Google Photos")
+
+// errBlockedPage is a captcha, "sorry" or "unusual traffic" page: not a signed-out
+// session, so the message does not say "login failed" (a wrapper tells them apart).
+var errBlockedPage = errors.New("blocked by Google: captcha or unusual traffic page")
 var errDownloadStartTimeout = errors.New("timeout waiting for download to start")
 var errItemDeadline = errors.New("timeout processing item")
 var errItemLimitReached = errors.New("-n items downloaded")
@@ -391,7 +395,7 @@ func isRunLevelError(ctx context.Context, err error) bool {
 	if errors.Is(err, syscall.ENOSPC) {
 		return true // out of disk space: no item can succeed
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, errSignedOut) || errors.Is(err, errPhotoTakenBeforeFromDate) ||
+	if errors.Is(err, context.Canceled) || errors.Is(err, errSignedOut) || errors.Is(err, errBlockedPage) || errors.Is(err, errPhotoTakenBeforeFromDate) ||
 		errors.Is(err, chromedp.ErrChannelClosed) || errors.Is(err, chromedp.ErrInvalidContext) || errors.Is(err, chromedp.ErrInvalidTarget) {
 		return true
 	}
@@ -453,15 +457,27 @@ func (s *Session) captureFatal(ctx context.Context, err error) {
 	captureScreenshot(ctx, filepath.Join(s.downloadDir, "error"), true)
 }
 
-// signedOut reports whether the worker's tab is on a Google sign-in page.
-func signedOut(ctx context.Context) bool {
+// stopPageError returns errSignedOut or errBlockedPage when the worker's tab is on
+// a Google sign-in page or on a captcha / block page, and nil otherwise.
+func stopPageError(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	var location string
-	if err := chromedp.Run(ctx, chromedp.Location(&location)); err != nil {
-		return false
+	var location, title string
+	if err := chromedp.Run(ctx, chromedp.Location(&location), chromedp.Title(&title)); err != nil {
+		return nil
 	}
-	return isSignedOutLocation(location)
+	return domStopError(gperr.ClassifyPage(location, title))
+}
+
+// domStopError maps a classifier result to the DOM engine's errors.
+func domStopError(err error) error {
+	switch {
+	case errors.Is(err, gperr.ErrBlocked):
+		return errBlockedPage
+	case err != nil:
+		return errSignedOut
+	}
+	return nil
 }
 
 func NewSession() (*Session, error) {
@@ -2584,8 +2600,8 @@ func (s *Session) downloadWorker(workerId int, jobs <-chan Job, resultChan chan<
 						errChan <- err
 						return
 					}
-					if signedOut(ctx) {
-						err = fmt.Errorf("%w (item %s: %v)", errSignedOut, imageId, err)
+					if stop := stopPageError(ctx); stop != nil {
+						err = fmt.Errorf("%w (item %s: %v)", stop, imageId, err)
 						s.captureFatal(ctx, err)
 						errChan <- err
 						return

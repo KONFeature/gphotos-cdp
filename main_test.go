@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/chromedp/chromedp"
+
+	"github.com/spraot/gphotos-cdp/internal/gperr"
 )
 
 func TestIsRunLevelError(t *testing.T) {
@@ -242,5 +244,24 @@ func TestNoProgress(t *testing.T) {
 		if got := noProgress(tt.lastSynced, tt.synced, tt.lastDown, tt.down, tt.lastFailed, tt.failed); got != tt.want {
 			t.Errorf("%s: noProgress = %v, want %v", tt.name, got, tt.want)
 		}
+	}
+}
+
+func TestDOMStopPagesAreToldApart(t *testing.T) {
+	signedOut := domStopError(gperr.ClassifyPage("https://accounts.google.com/v3/signin/identifier", ""))
+	if !errors.Is(signedOut, errSignedOut) || !strings.HasPrefix(signedOut.Error(), "login failed") {
+		t.Errorf("signed out: %v", signedOut)
+	}
+	for _, loc := range []string{"https://www.google.com/sorry/index", "https://www.google.com/recaptcha/api2/anchor"} {
+		err := domStopError(gperr.ClassifyPage(loc, ""))
+		if !errors.Is(err, errBlockedPage) || strings.Contains(err.Error(), "login failed") || !strings.Contains(err.Error(), "blocked by Google") {
+			t.Errorf("%s: %v", loc, err)
+		}
+		if !isRunLevelError(context.Background(), err) {
+			t.Errorf("%s: must end the run", loc)
+		}
+	}
+	if domStopError(gperr.ClassifyPage("https://photos.google.com/", "Google Photos")) != nil {
+		t.Error("a photos page is no stop page")
 	}
 }
