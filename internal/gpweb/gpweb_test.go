@@ -1,0 +1,453 @@
+package gpweb
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+// --- synthetic fixtures mirroring the real shapes (invented keys, names, numbers) ---
+
+const baseThumb = "https://photos.fife.usercontent.google.com/pw/TESTTOKEN"
+
+func listRow(key string, ms, tz int64, ext map[string]any) []any {
+	if ext == nil {
+		ext = map[string]any{}
+	}
+	ext["15"] = 12345.0
+	if _, ok := ext["163238866"]; !ok {
+		ext["163238866"] = []any{false}
+	}
+	return []any{key, []any{baseThumb + key, 4000.0, 3000.0, nil, nil, nil, nil, nil, []any{1.0}, []any{12345678.0}},
+		float64(ms), "dedup-" + key, float64(tz), float64(ms + 1000), nil, []any{[]any{1.0}}, 2.0, ext}
+}
+
+func timeline(rows [][]any, next string, lastMs int64) []any {
+	r := make([]any, len(rows))
+	for i := range rows {
+		r[i] = rows[i]
+	}
+	var n any
+	if next != "" {
+		n = next
+	}
+	return []any{r, n, fmt.Sprint(lastMs)}
+}
+
+func detailsPayload(key, name string, size int64) []any {
+	d := make([]any, 33)
+	d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7] = key, "a caption", name, 1700000000000.0, 3600000.0, float64(size), 4000.0, 3000.0
+	d[11] = "dedup-" + key
+	d[23] = []any{"TestMake", "TestModel", nil, 1.0}
+	return []any{d}
+}
+
+func infoPayload(key string, edited, video bool) []any {
+	thumb := []any{baseThumb + key, 4000.0, 3000.0, nil, nil}
+	if edited {
+		thumb[4] = []any{[]any{2000.0, 1500.0}}
+	}
+	ext := map[string]any{"163238866": []any{false}}
+	if video {
+		ext["76647426"] = []any{5000.0}
+	}
+	item := make([]any, 16)
+	item[0], item[1], item[13], item[15] = key, thumb, false, ext
+	p := make([]any, 14)
+	p[0] = item
+	if !video {
+		p[1] = baseThumb + key + "=s0-d-I"
+		p[7] = "https://lh3.google.com/pwu/ORIG" + key
+	}
+	return p
+}
+
+func albumRow(key, title string, shared bool) []any {
+	blk := []any{nil, title, []any{1.0, 2.0, nil, nil, 3.0, nil, nil, nil, nil, 9.0}, 7.0, nil, "authkey"}
+	if shared {
+		blk[4] = true
+	}
+	return []any{key, []any{"cover"}, nil, nil, nil, nil, []any{[]any{1.0}}, nil, map[string]any{"72930366": blk}}
+}
+
+// wrap makes a batchexecute response body with the given per-call payloads.
+func wrap(t *testing.T, rpc string, ids []string, payloads []any) string {
+	t.Helper()
+	var entries []any
+	for i, p := range payloads {
+		var inner any
+		var errc any
+		if p == nil {
+			errc = []any{3.0}
+		} else {
+			b, _ := json.Marshal(p)
+			inner = string(b)
+		}
+		entries = append(entries, []any{"wrb.fr", rpc, inner, nil, nil, errc, ids[i]})
+	}
+	entries = append(entries, []any{"di", 42.0}, []any{"af.httprm", 42.0, "1", 11.0})
+	line, _ := json.Marshal(entries)
+	return ")]}'\n\n" + fmt.Sprint(len(line)) + "\n" + string(line) + "\n25\n[[\"e\",4,null,null,1336]]\n"
+}
+
+type fakeTransport struct {
+	t        *testing.T
+	sessions int
+	requests []string // decoded f.req of each request
+	handler  func(rpc string, calls []callIn) string
+	status   int
+}
+
+type callIn struct {
+	ID   string
+	Data json.RawMessage
+}
+
+func (f *fakeTransport) Session(ctx context.Context) (Session, error) {
+	f.sessions++
+	return Session{PathPrefix: "/_/PhotosUi/", SourcePath: "/", FSID: "sid", BL: "boq_test", At: "tok:1", HL: "fr"}, nil
+}
+
+func (f *fakeTransport) Post(ctx context.Context, urlPath, body string) (int, string, error) {
+	vals, _ := url.ParseQuery(strings.TrimSuffix(body, "&"))
+	var freq [][][]any
+	if err := json.Unmarshal([]byte(vals.Get("f.req")), &freq); err != nil {
+		f.t.Fatalf("bad f.req: %v", err)
+	}
+	f.requests = append(f.requests, vals.Get("f.req"))
+	if vals.Get("at") != "tok:1" {
+		f.t.Fatalf("at missing")
+	}
+	var calls []callIn
+	rpc := ""
+	for _, c := range freq[0] {
+		rpc = c[0].(string)
+		calls = append(calls, callIn{ID: c[3].(string), Data: json.RawMessage(c[1].(string))})
+	}
+	st := f.status
+	if st == 0 {
+		st = 200
+	}
+	return st, f.handler(rpc, calls), nil
+}
+
+func newClient(t *testing.T, h func(rpc string, calls []callIn) string) (*Client, *fakeTransport) {
+	ft := &fakeTransport{t: t, handler: h}
+	c := New(ft)
+	c.MinInterval = 0
+	return c, ft
+}
+
+// --- tests ---
+
+func TestAllowlistRefusesUnknownAndMutatingIDs(t *testing.T) {
+	for _, rpc := range []string{"zy0IHe", "nMFwOc", "yCLA7", "dnv2s", "e9T5je", "F2A0H", "", "lcxiM ", "Z5xsfc,x"} {
+		_, _, err := BuildRequest(Session{}, []Call{{RPC: rpc, Data: []any{}}}, 1)
+		var na *ErrNotAllowed
+		if !errors.As(err, &na) {
+			t.Errorf("rpc %q: want ErrNotAllowed, got %v", rpc, err)
+		}
+	}
+	// one refused call refuses the whole batch
+	_, _, err := BuildRequest(Session{}, []Call{{RPC: RPCDetails, Data: []any{"k"}}, {RPC: "zy0IHe", Data: []any{nil}}}, 1)
+	if err == nil {
+		t.Fatal("mixed batch must be refused")
+	}
+}
+
+func TestAllowlistPayloadRestrictions(t *testing.T) {
+	ok := func(rpc string, data any) bool { return checkAllowed(rpc, data) == nil }
+	if !ok(RPCUploadList, []any{"", []any{[]any{4, "ra", 0, 0}}, nil}) || !ok(RPCUploadList, []any{"", []any{[]any{4, "ra", 0, 0}}, "page"}) {
+		t.Error("EzkLib upload-date listing must be allowed")
+	}
+	for _, bad := range []any{
+		[]any{"Favorites", []any{[]any{5, "8", 0, 9}}, nil},
+		[]any{"cat", nil, nil},
+		[]any{"", []any{[]any{4, "ra", 0, 1}}, nil},
+		[]any{"", []any{[]any{4, "ra", 0, 0}}, 5},
+		[]any{"", []any{[]any{4, "ra", 0, 0}}},
+	} {
+		if ok(RPCUploadList, bad) {
+			t.Errorf("EzkLib payload %v must be refused", bad)
+		}
+	}
+	if !ok(RPCVideoURL, [][]string{{"AF1QipTESTVIDEOKEY"}}) {
+		t.Error("pLFTfd exact shape must be allowed")
+	}
+	for _, bad := range []any{
+		[]any{[]any{"AF1QipTESTVIDEOKEY"}, nil, nil, 1},
+		[][]string{{"AF1QipTESTVIDEOKEY", "AF1QipTESTOTHERKEY"}},
+		[][]string{{"AF1QipTESTVIDEOKEY"}, {"AF1QipTESTOTHERKEY"}},
+		[]any{[]any{"AF1QipTESTVIDEOKEY"}, nil, "authkey"},
+		[][]string{{"bad key with spaces"}},
+		[][]string{{}},
+		"AF1QipTESTVIDEOKEY",
+	} {
+		if ok(RPCVideoURL, bad) {
+			t.Errorf("pLFTfd payload %v must be refused", bad)
+		}
+	}
+}
+
+func TestBuildRequestEnvelope(t *testing.T) {
+	s := Session{PathPrefix: "/_/PhotosUi/", SourcePath: "/photo/AF1QipTEST", FSID: "123", BL: "boq_x", At: "tok:9", HL: "fr"}
+	p, body, err := BuildRequest(s, []Call{{RPC: RPCDetails, Data: []any{"AF1QipA"}, ID: "1"}, {RPC: RPCDetails, Data: []any{"AF1QipB"}, ID: "2"}}, 200000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(p)
+	if u.Path != "/_/PhotosUi/data/batchexecute" {
+		t.Errorf("path %q", u.Path)
+	}
+	q := u.Query()
+	for k, want := range map[string]string{"rpcids": "fDcn4b", "source-path": "/photo/AF1QipTEST", "f.sid": "123", "bl": "boq_x", "hl": "fr", "rt": "c", "_reqid": "200000"} {
+		if q.Get(k) != want {
+			t.Errorf("%s=%q want %q", k, q.Get(k), want)
+		}
+	}
+	form, _ := url.ParseQuery(body)
+	if form.Get("at") != "tok:9" || !strings.HasSuffix(body, "&") {
+		t.Errorf("at/trailing &: %q", body)
+	}
+	if got := form.Get("f.req"); got != `[[["fDcn4b","[\"AF1QipA\"]",null,"1"],["fDcn4b","[\"AF1QipB\"]",null,"2"]]]` {
+		t.Errorf("f.req %s", got)
+	}
+}
+
+func TestParseResponseKeepsWrbFrLinesAndErrors(t *testing.T) {
+	body := wrap(t, "VrseUb", []string{"1", "2"}, []any{[]any{"x"}, nil})
+	res, err := ParseResponse(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) != 2 || res[0].ID != "1" || string(res[0].Payload) != `["x"]` {
+		t.Fatalf("results %+v", res)
+	}
+	if len(res[1].ErrCode) != 1 || res[1].ErrCode[0] != 3 || res[1].Payload != nil {
+		t.Fatalf("error entry %+v", res[1])
+	}
+	if _, err := ParseResponse(")]}'\n\n5\n[[\"e\"]]\n"); err == nil {
+		t.Fatal("a response without wrb.fr must be an error")
+	}
+}
+
+func TestListPageFiltersByWallClockAndStops(t *testing.T) {
+	tz := int64(3600000)
+	d := func(day int) int64 { return time.Date(2026, 3, day, 12, 0, 0, 0, time.UTC).UnixMilli() - tz }
+	rows := [][]any{
+		listRow("AF1QipTEST4", d(22), tz, nil),
+		listRow("AF1QipTEST3", d(21), tz, map[string]any{"76647426": []any{61000.0}}),
+		listRow("AF1QipTEST2", d(20), tz, map[string]any{"129168200": []any{nil, []any{[]any{482345678.0, 23456789.0}}}}),
+		listRow("AF1QipTEST1", d(19), tz, nil),
+	}
+	c, ft := newClient(t, func(rpc string, calls []callIn) string {
+		if rpc != RPCTimeline {
+			t.Fatalf("rpc %s", rpc)
+		}
+		return wrap(t, rpc, []string{"generic"}, []any{timeline(rows, "next-page", d(19))})
+	})
+	from := time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 3, 22, 0, 0, 0, 0, time.UTC)
+	items, next, done, err := c.ListPage(context.Background(), Cursor{}, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].Key != "AF1QipTEST3" || items[1].Key != "AF1QipTEST2" {
+		t.Fatalf("items %+v", items)
+	}
+	if !done || next != (Cursor{}) {
+		t.Errorf("page reached items older than from: done=%v next=%+v", done, next)
+	}
+	if !items[0].IsVideo || items[0].DurationMs != 61000 {
+		t.Errorf("video flag/duration: %+v", items[0])
+	}
+	if g := items[1].Geo; g == nil || g.Lat < 48.23 || g.Lat > 48.24 || g.Lng < 2.34 || g.Lng > 2.35 {
+		t.Errorf("geo %+v", items[1].Geo)
+	}
+	if items[0].WallClock().Hour() != 12 || items[0].TZOffsetMs != tz {
+		t.Errorf("wall clock %v", items[0].WallClock())
+	}
+	if !strings.Contains(ft.requests[0], `"[null,null,500,null,1,1]"`) {
+		t.Errorf("first page payload: %s", ft.requests[0])
+	}
+
+	// unbounded walk continues with cursor = last ts - 1 and the page id
+	items, next, done, err = c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{})
+	if err != nil || len(items) != 4 || done || next.PageID != "next-page" || next.BeforeMs != d(19)-1 {
+		t.Fatalf("unbounded: %d items done=%v next=%+v err=%v", len(items), done, next, err)
+	}
+	if _, _, _, err = c.ListPage(context.Background(), next, time.Time{}, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ft.requests[len(ft.requests)-1], fmt.Sprintf(`"[\"next-page\",%d,500,null,1,1]"`, d(19)-1)) {
+		t.Errorf("continuation payload: %s", ft.requests[len(ft.requests)-1])
+	}
+	if ft.sessions != 1 {
+		t.Errorf("session must be cached, read %d times", ft.sessions)
+	}
+}
+
+func TestSchemaDriftFailsClosedWithPath(t *testing.T) {
+	bad := listRow("AF1QipTEST1", 1700000000000, 0, nil)
+	bad[2] = "not a number"
+	c, _ := newClient(t, func(rpc string, calls []callIn) string {
+		return wrap(t, rpc, []string{"generic"}, []any{timeline([][]any{bad}, "", 0)})
+	})
+	_, _, _, err := c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{})
+	var se *SchemaError
+	if !errors.As(err, &se) || se.Path != "[0][0][2]" {
+		t.Fatalf("want SchemaError at [0][0][2], got %v", err)
+	}
+	noExt := listRow("AF1QipTEST1", 1700000000000, 0, nil)
+	noExt[9] = nil
+	c, _ = newClient(t, func(rpc string, calls []callIn) string {
+		return wrap(t, rpc, []string{"generic"}, []any{timeline([][]any{noExt}, "", 0)})
+	})
+	if _, _, _, err = c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{}); !errors.As(err, &se) {
+		t.Fatalf("missing extension object must be drift, got %v", err)
+	}
+}
+
+func TestDetailsBatchesAndChecksKeys(t *testing.T) {
+	c, ft := newClient(t, func(rpc string, calls []callIn) string {
+		ids := make([]string, len(calls))
+		ps := make([]any, len(calls))
+		for i, cl := range calls {
+			var k []string
+			json.Unmarshal(cl.Data, &k)
+			ids[i], ps[i] = cl.ID, detailsPayload(k[0], "IMG_"+k[0]+".jpg", int64(100+i))
+		}
+		return wrap(t, rpc, ids, ps)
+	})
+	c.BatchSize = 2
+	d, err := c.Details(context.Background(), []string{"AF1QipTESTa", "AF1QipTESTb", "AF1QipTESTc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ft.requests) != 2 {
+		t.Errorf("3 keys with batch 2 = 2 requests, got %d", len(ft.requests))
+	}
+	got := d["AF1QipTESTb"]
+	if got.Name != "IMG_AF1QipTESTb.jpg" || got.Size != 101 || got.CameraMake != "TestMake" || got.CameraModel != "TestModel" || got.TZOffsetMs != 3600000 || got.Description != "a caption" {
+		t.Errorf("details %+v", got)
+	}
+
+	c2, _ := newClient(t, func(rpc string, calls []callIn) string {
+		return wrap(t, rpc, []string{"1"}, []any{detailsPayload("AF1QipTESTother", "x.jpg", 1)})
+	})
+	if _, err := c2.Details(context.Background(), []string{"AF1QipTESTa"}); err == nil {
+		t.Fatal("a mismatching key must be refused")
+	}
+}
+
+func TestDownloadTargetsPlainEditedVideo(t *testing.T) {
+	c, _ := newClient(t, func(rpc string, calls []callIn) string {
+		switch rpc {
+		case RPCItemInfo:
+			ids := make([]string, len(calls))
+			ps := make([]any, len(calls))
+			for i, cl := range calls {
+				var k []any
+				json.Unmarshal(cl.Data, &k)
+				key := k[0].(string)
+				ids[i], ps[i] = cl.ID, infoPayload(key, key == "AF1QipTESTedited", false)
+			}
+			return wrap(t, rpc, ids, ps)
+		case RPCVideoURL:
+			if string(calls[0].Data) != `[["AF1QipTESTvideo"]]` {
+				t.Fatalf("pLFTfd payload %s", calls[0].Data)
+			}
+			return wrap(t, rpc, []string{"generic"}, []any{[]any{"https://video-downloads.googleusercontent.com/ADGPM2TEST"}})
+		}
+		t.Fatalf("unexpected rpc %s", rpc)
+		return ""
+	})
+	items := []Item{{Key: "AF1QipTESTplain"}, {Key: "AF1QipTESTedited"}, {Key: "AF1QipTESTvideo", IsVideo: true}}
+	det := map[string]Details{
+		"AF1QipTESTplain":  {Name: "a.jpg", Size: 10},
+		"AF1QipTESTedited": {Name: "b.jpg", Size: 20},
+		"AF1QipTESTvideo":  {Name: "c.mp4", Size: 30},
+	}
+	got, err := c.DownloadTargets(context.Background(), items, det)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := got["AF1QipTESTplain"]; len(p) != 1 || p[0].IsEdited || p[0].IsOriginal || p[0].FileName != "a.jpg" || !strings.HasSuffix(p[0].URL, "=s0-d-I") {
+		t.Errorf("plain %+v", p)
+	}
+	e := got["AF1QipTESTedited"]
+	if len(e) != 2 || !e[0].IsEdited || e[0].FileName != "b.jpg" || !e[1].IsOriginal || e[1].FileName != "b_original.jpg" || !strings.Contains(e[1].URL, "lh3.google.com/pwu/") || e[1].Size != 20 {
+		t.Errorf("edited %+v", e)
+	}
+	v := got["AF1QipTESTvideo"]
+	if len(v) != 1 || !v[0].IsVideo || v[0].URL != "https://video-downloads.googleusercontent.com/ADGPM2TEST?authuser=0" {
+		t.Errorf("video %+v", v)
+	}
+}
+
+func TestAlbumsAndAlbumItems(t *testing.T) {
+	c, _ := newClient(t, func(rpc string, calls []callIn) string {
+		switch rpc {
+		case RPCAlbums:
+			return wrap(t, rpc, []string{"generic"}, []any{[]any{[]any{albumRow("AF1QipTESTalbum1", "Trip", true), albumRow("AF1QipTESTalbum2", "Home", false)}, "more"}})
+		case RPCAlbumItems:
+			rows := []any{listRow("AF1QipTESTscoped", 1700000000000, 0, nil)}
+			return wrap(t, rpc, []string{"generic"}, []any{[]any{nil, rows, "page2", []any{"hdr"}}})
+		}
+		return ""
+	})
+	albums, next, err := c.Albums(context.Background(), "")
+	if err != nil || next != "more" || len(albums) != 2 {
+		t.Fatalf("albums %+v next=%q err=%v", albums, next, err)
+	}
+	if a := albums[0]; a.Title != "Trip" || !a.Shared || a.Count != 7 || a.AuthKey != "authkey" || a.CreatedMs != 1 || a.ModifiedMs != 9 {
+		t.Errorf("album %+v", a)
+	}
+	if albums[1].Shared {
+		t.Errorf("unshared album flagged shared")
+	}
+	items, next, err := c.AlbumItems(context.Background(), "AF1QipTESTalbum1", "")
+	if err != nil || next != "page2" || len(items) != 1 || items[0].DedupKey != "dedup-AF1QipTESTscoped" {
+		t.Fatalf("album items %+v next=%q err=%v", items, next, err)
+	}
+}
+
+func TestBlockedStatusesStop(t *testing.T) {
+	for _, st := range []int{401, 403, 429} {
+		c, ft := newClient(t, func(rpc string, calls []callIn) string { return "" })
+		ft.status = st
+		_, _, _, err := c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{})
+		var b *ErrBlocked
+		if !errors.As(err, &b) || b.Status != st {
+			t.Errorf("status %d: %v", st, err)
+		}
+	}
+}
+
+func TestPacingSpacesRequests(t *testing.T) {
+	c, ft := newClient(t, func(rpc string, calls []callIn) string {
+		return wrap(t, rpc, []string{"generic"}, []any{timeline(nil, "", 0)})
+	})
+	c.MinInterval = 80 * time.Millisecond
+	start := time.Now()
+	for i := 0; i < 3; i++ {
+		c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{})
+	}
+	if d := time.Since(start); d < 160*time.Millisecond {
+		t.Errorf("3 requests took %v, want >= 160ms", d)
+	}
+	_ = ft
+}
+
+func TestOriginalName(t *testing.T) {
+	for in, want := range map[string]string{"a.jpg": "a_original.jpg", "a.b.png": "a.b_original.png", "noext": "noext_original", "": ""} {
+		if got := originalName(in); got != want {
+			t.Errorf("%q -> %q want %q", in, got, want)
+		}
+	}
+}

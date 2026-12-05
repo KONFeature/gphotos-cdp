@@ -1,0 +1,349 @@
+package gpweb
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Transport sends requests from inside a signed-in photos.google.com page. Implemented by
+// package gpweb/cdp (fetch() in the page); tests use fakes.
+type Transport interface {
+	// Session reads the live WIZ values of the page. It must fail with ErrSignedOut when
+	// the page's main frame is on a sign-in or challenge page.
+	Session(ctx context.Context) (Session, error)
+	// Post sends a form POST to a path relative to https://photos.google.com and returns
+	// the HTTP status and body. Small JSON only: media bytes never go through here.
+	Post(ctx context.Context, urlPath, body string) (status int, resp string, err error)
+}
+
+// Errors the engine must treat specially.
+var (
+	// ErrSignedOut: the main frame is on accounts.google.com, an account chooser or a
+	// verification page. Report "login failed" and stop; never retry.
+	ErrSignedOut = errors.New("gpweb: signed out (login failed)")
+)
+
+// ErrBlocked is an HTTP 401/403/429 from the RPC endpoint. Stop and report; never retry.
+type ErrBlocked struct{ Status int }
+
+func (e *ErrBlocked) Error() string {
+	return fmt.Sprintf("gpweb: HTTP %d from batchexecute: stop", e.Status)
+}
+
+// ErrRPC is a per-call failure reported by the server (wrb.fr with an error code).
+type ErrRPC struct {
+	RPC  string
+	Code []int
+}
+
+func (e *ErrRPC) Error() string {
+	return fmt.Sprintf("gpweb: rpc %s failed with code %v", e.RPC, e.Code)
+}
+
+// Client issues allowlisted read-only RPCs, paced.
+type Client struct {
+	T Transport
+	// MinInterval is the minimum time between two requests (default 500 ms = 2 req/s).
+	MinInterval time.Duration
+	// BatchSize is the number of calls of one rpc id per request for Details/ItemInfo (default 50).
+	BatchSize int
+	// PageSize for timeline requests (default 500).
+	PageSize int
+
+	mu    sync.Mutex
+	sess  *Session
+	last  time.Time
+	reqID int
+}
+
+// New returns a client with the default pacing.
+func New(t Transport) *Client {
+	return &Client{T: t, MinInterval: 500 * time.Millisecond, BatchSize: 50, PageSize: 500}
+}
+
+// Invalidate drops the cached session so the next call reads fresh WIZ values (call after
+// navigating the page or after an auth-looking error).
+func (c *Client) Invalidate() {
+	c.mu.Lock()
+	c.sess = nil
+	c.mu.Unlock()
+}
+
+// do sends one batch of calls, paced, and returns the results by call id.
+func (c *Client) do(ctx context.Context, calls []Call) (map[string]Result, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock() // also serialises requests: pacing is global
+	if c.sess == nil {
+		s, err := c.T.Session(ctx)
+		if err != nil {
+			return nil, err
+		}
+		c.sess = &s
+	}
+	if wait := c.MinInterval - time.Since(c.last); wait > 0 {
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	c.reqID += 100000
+	path, body, err := BuildRequest(*c.sess, calls, c.reqID)
+	if err != nil {
+		return nil, err
+	}
+	status, resp, err := c.T.Post(ctx, path, body)
+	c.last = time.Now()
+	if err != nil {
+		return nil, err
+	}
+	switch status {
+	case 200:
+	case 401, 403, 429:
+		return nil, &ErrBlocked{Status: status}
+	default:
+		return nil, fmt.Errorf("gpweb: HTTP %d from batchexecute", status)
+	}
+	results, err := ParseResponse(resp)
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[string]Result, len(results))
+	for _, r := range results {
+		id := r.ID
+		if id == "" {
+			id = "generic"
+		}
+		m[id] = r
+	}
+	return m, nil
+}
+
+func (c *Client) one(ctx context.Context, rpc string, data any) (Result, error) {
+	m, err := c.do(ctx, []Call{{RPC: rpc, Data: data, ID: "generic"}})
+	if err != nil {
+		return Result{}, err
+	}
+	r, ok := m["generic"]
+	if !ok {
+		return Result{}, &SchemaError{RPC: rpc, Path: "wrb.fr", Want: "entry with id generic"}
+	}
+	if len(r.ErrCode) > 0 || r.Payload == nil {
+		return r, &ErrRPC{RPC: rpc, Code: r.ErrCode}
+	}
+	return r, nil
+}
+
+// Cursor is the position of a timeline walk. The zero value starts at the newest item.
+type Cursor struct {
+	PageID   string // nextPageId of the previous page
+	BeforeMs int64  // last item timestamp - 1 of the previous page
+}
+
+// ListPage fetches one timeline page (newest first) and filters it client-side by wall-clock
+// capture time: items before `from` or after `to` (zero values = unbounded) are dropped.
+// done is true when the walk is finished: no next page, or the page reached items older than from.
+func (c *Client) ListPage(ctx context.Context, cur Cursor, from, to time.Time) (items []Item, next Cursor, done bool, err error) {
+	var pageID, before any
+	if cur.PageID != "" {
+		pageID = cur.PageID
+	}
+	if cur.BeforeMs != 0 {
+		before = cur.BeforeMs
+	}
+	r, err := c.one(ctx, RPCTimeline, []any{pageID, before, c.PageSize, nil, 1, 1})
+	if err != nil {
+		return nil, cur, false, err
+	}
+	all, nextPage, lastMs, err := parseTimeline(r.Payload)
+	if err != nil {
+		return nil, cur, false, err
+	}
+	for _, it := range all {
+		w := it.WallClock()
+		if !from.IsZero() && w.Before(from) {
+			continue
+		}
+		if !to.IsZero() && !w.Before(to) {
+			continue
+		}
+		items = append(items, it)
+	}
+	reachedFrom := len(all) > 0 && !from.IsZero() && all[len(all)-1].WallClock().Before(from)
+	if nextPage == "" || len(all) == 0 || reachedFrom {
+		return items, Cursor{}, true, nil
+	}
+	return items, Cursor{PageID: nextPage, BeforeMs: lastMs - 1}, false, nil
+}
+
+// Details fetches file name, size, camera etc. for keys, BatchSize calls per request.
+func (c *Client) Details(ctx context.Context, keys []string) (map[string]Details, error) {
+	out := make(map[string]Details, len(keys))
+	for _, chunk := range chunks(keys, c.BatchSize) {
+		calls := make([]Call, len(chunk))
+		for i, k := range chunk {
+			calls[i] = Call{RPC: RPCDetails, Data: []any{k}, ID: strconv.Itoa(i + 1)}
+		}
+		m, err := c.do(ctx, calls)
+		if err != nil {
+			return nil, err
+		}
+		for i, k := range chunk {
+			r, ok := m[strconv.Itoa(i+1)]
+			if !ok || len(r.ErrCode) > 0 || r.Payload == nil {
+				return nil, &ErrRPC{RPC: RPCDetails, Code: r.ErrCode}
+			}
+			d, err := parseDetails(r.Payload)
+			if err != nil {
+				return nil, err
+			}
+			if d.Key != k {
+				return nil, &SchemaError{RPC: RPCDetails, Path: "[0][0]", Want: "the requested key"}
+			}
+			out[k] = d
+		}
+	}
+	return out, nil
+}
+
+// ItemInfo fetches download URLs and edit state (VrseUb), BatchSize calls per request.
+func (c *Client) ItemInfo(ctx context.Context, keys []string) (map[string]Info, error) {
+	out := make(map[string]Info, len(keys))
+	for _, chunk := range chunks(keys, c.BatchSize) {
+		calls := make([]Call, len(chunk))
+		for i, k := range chunk {
+			// the page sends [key, null, null, 1]
+			calls[i] = Call{RPC: RPCItemInfo, Data: []any{k, nil, nil, 1}, ID: strconv.Itoa(i + 1)}
+		}
+		m, err := c.do(ctx, calls)
+		if err != nil {
+			return nil, err
+		}
+		for i, k := range chunk {
+			r, ok := m[strconv.Itoa(i+1)]
+			if !ok || len(r.ErrCode) > 0 || r.Payload == nil {
+				return nil, &ErrRPC{RPC: RPCItemInfo, Code: r.ErrCode}
+			}
+			in, err := parseInfo(r.Payload)
+			if err != nil {
+				return nil, err
+			}
+			if in.Key != k {
+				return nil, &SchemaError{RPC: RPCItemInfo, Path: "[0][0]", Want: "the requested key"}
+			}
+			out[k] = in
+		}
+	}
+	return out, nil
+}
+
+// VideoURL asks for the download URL of one video (pLFTfd, one key per call, like the page).
+// The URL is short-lived: download right after getting it.
+func (c *Client) VideoURL(ctx context.Context, key string) (string, error) {
+	r, err := c.one(ctx, RPCVideoURL, [][]string{{key}})
+	if err != nil {
+		return "", err
+	}
+	u, err := parseVideoURL(r.Payload)
+	if err != nil {
+		return "", err
+	}
+	return u + "?authuser=0", nil
+}
+
+// DownloadTargets returns the files to fetch for items. Photos need one ItemInfo lookup
+// (batched) to tell edited from plain items; videos need one pLFTfd call each. details is
+// optional and only used to fill FileName and Size.
+func (c *Client) DownloadTargets(ctx context.Context, items []Item, details map[string]Details) (map[string][]Target, error) {
+	var photoKeys []string
+	for _, it := range items {
+		if !it.IsVideo {
+			photoKeys = append(photoKeys, it.Key)
+		}
+	}
+	infos, err := c.ItemInfo(ctx, photoKeys)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][]Target, len(items))
+	for _, it := range items {
+		d := details[it.Key]
+		if it.IsVideo {
+			u, err := c.VideoURL(ctx, it.Key)
+			if err != nil {
+				return nil, err
+			}
+			out[it.Key] = []Target{{Key: it.Key, URL: u, FileName: d.Name, IsVideo: true, Size: d.Size}}
+			continue
+		}
+		in := infos[it.Key]
+		if in.IsVideo { // listing said photo, info says video: refuse to guess
+			return nil, &SchemaError{RPC: RPCItemInfo, Path: "[0][15]{76647426}", Want: "consistent video flag"}
+		}
+		ts := []Target{{Key: it.Key, URL: in.DownloadURL, FileName: d.Name, IsEdited: in.Edited}}
+		if in.Edited {
+			ts = append(ts, Target{Key: it.Key, URL: in.OriginalURL, FileName: originalName(d.Name), IsOriginal: true, Size: d.Size})
+		} else {
+			ts[0].Size = d.Size
+		}
+		out[it.Key] = ts
+	}
+	return out, nil
+}
+
+// originalName inserts _original before the extension.
+func originalName(name string) string {
+	if name == "" {
+		return ""
+	}
+	if i := strings.LastIndex(name, "."); i > 0 {
+		return name[:i] + "_original" + name[i:]
+	}
+	return name + "_original"
+}
+
+// Albums lists albums (own and shared by link), one page; pass the returned next id to continue.
+func (c *Client) Albums(ctx context.Context, pageID string) ([]Album, string, error) {
+	var pid any
+	if pageID != "" {
+		pid = pageID
+	}
+	r, err := c.one(ctx, RPCAlbums, []any{pid, nil, nil, nil, 1, nil, nil, 100, []any{2}, 5})
+	if err != nil {
+		return nil, "", err
+	}
+	return parseAlbums(r.Payload)
+}
+
+// AlbumItems lists one page of an album's items. Keys are album-scoped: join with the
+// library on DedupKey. next is "" at the end.
+func (c *Client) AlbumItems(ctx context.Context, albumKey, pageID string) ([]Item, string, error) {
+	var pid any
+	if pageID != "" {
+		pid = pageID
+	}
+	// payload as the page sends it for the first page: [albumKey, null, null, null]; later pages carry the page id at [1]
+	r, err := c.one(ctx, RPCAlbumItems, []any{albumKey, pid, nil, nil})
+	if err != nil {
+		return nil, "", err
+	}
+	return parseAlbumItems(r.Payload)
+}
+
+func chunks(s []string, n int) [][]string {
+	if n < 1 {
+		n = 1
+	}
+	var out [][]string
+	for len(s) > 0 {
+		k := min(n, len(s))
+		out = append(out, s[:k])
+		s = s[k:]
+	}
+	return out
+}
