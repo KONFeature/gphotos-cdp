@@ -37,6 +37,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/evilsocket/islazy/zip"
@@ -262,9 +263,15 @@ type Session struct {
 	downloadedItems  sync.Map
 	newDownloadChan  chan NewDownload
 	skippedCount     atomic.Uint64
-	failures         failureStreak
+	failures         failureStreak // consecutive failed items
+	loadFailures     failureStreak // consecutive items whose page did not load
+	failedSkips      atomic.Uint64 // items skipped because of a failure
 	budget           *itemBudget
-	muFailedFile     sync.Mutex
+	failed           *failedList
+
+	// per-item steps, replaced in tests (nil: the real ones)
+	getPhotoDataFn  func(ctx context.Context, log zerolog.Logger, imageId string) (PhotoData, error)
+	startDownloadFn func(ctx context.Context, log zerolog.Logger, imageId string, isOriginal bool, hasOriginal *bool, downloadChan <-chan NewDownload) (NewDownload, <-chan bool, error)
 }
 
 // itemBudget limits the number of new items downloaded (-n). A worker takes a
@@ -344,6 +351,9 @@ func isRunLevelError(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return true
 	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return true // out of disk space: no item can succeed
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, errSignedOut) || errors.Is(err, errPhotoTakenBeforeFromDate) ||
 		errors.Is(err, chromedp.ErrChannelClosed) || errors.Is(err, chromedp.ErrInvalidContext) || errors.Is(err, chromedp.ErrInvalidTarget) {
 		return true
@@ -381,11 +391,30 @@ func recordFailedItem(dir, imageId string, when time.Time, itemErr error) error 
 // has no files (they are removed on error), so the next run retries it.
 func (s *Session) skipItem(log zerolog.Logger, imageId string, err error) {
 	log.Warn().Err(err).Msg("skipping item, the next run will retry it")
-	s.muFailedFile.Lock()
-	defer s.muFailedFile.Unlock()
-	if ferr := recordFailedItem(s.downloadDir, imageId, time.Now(), err); ferr != nil {
+	s.failedSkips.Add(1)
+	if ferr := s.failed.record(imageId, time.Now(), err); ferr != nil {
 		log.Warn().Err(ferr).Msg("could not write to .failed")
 	}
+}
+
+// afterSkip makes sure that nothing of a skipped item can be taken for the next one.
+func (s *Session) afterSkip(downloadChan <-chan NewDownload) {
+	for {
+		select {
+		case <-downloadChan:
+		default:
+			return
+		}
+	}
+}
+
+// captureFatal saves error.png and error.html for an error that ends the run
+// (not for a clean stop, and not when the browser is already gone).
+func (s *Session) captureFatal(ctx context.Context, err error) {
+	if isSyncStop(err) || ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	captureScreenshot(ctx, filepath.Join(s.downloadDir, "error"))
 }
 
 // signedOut reports whether the worker's tab is on a Google sign-in page.
@@ -470,6 +499,7 @@ func NewSession() (*Session, error) {
 		albumPath:       albumPath,
 		newDownloadChan: make(chan NewDownload),
 		budget:          newItemBudget(*nItemsFlag),
+		failed:          loadFailedList(downloadDir),
 	}
 
 	for _, e := range downloadDirEntries {
@@ -1967,6 +1997,12 @@ func getScrollPosition(ctx context.Context, sliderPos *float64) error {
 func (s *Session) resync(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// leave .failed with the items that still fail, once each
+	defer func() {
+		if err := s.failed.rewrite(); err != nil {
+			log.Warn().Err(err).Msg("could not update .failed")
+		}
+	}()
 
 	listenNavEvents(ctx)
 
@@ -2064,6 +2100,7 @@ func (s *Session) resync(ctx context.Context) error {
 	go func(ctx context.Context) {
 		lastSyncedCount := 0
 		lastDownloadedCount := 0
+		lastFailedSkips := uint64(0)
 		iterationsWithNoProgressCount := 0
 		start := time.Now()
 		for {
@@ -2089,7 +2126,8 @@ func (s *Session) resync(ctx context.Context) error {
 				log.Info().Msgf("in total: synced %v items, downloaded %v, progress: %.2f%%", syncedCount, downloadedCount, progress*100)
 				return
 			}
-			if syncedCount == lastSyncedCount && downloadedCount == lastDownloadedCount {
+			failedSkips := s.failedSkips.Load()
+			if noProgress(lastSyncedCount, syncedCount, lastDownloadedCount, downloadedCount, lastFailedSkips, failedSkips) {
 				iterationsWithNoProgressCount++
 				if iterationsWithNoProgressCount > 20 {
 					// Deadman: neither enumeration nor downloads
@@ -2105,7 +2143,7 @@ func (s *Session) resync(ctx context.Context) error {
 					// crash without saving state and without giving
 					// the wrapper a clean exit code to retry against.
 					select {
-					case s.globalErrChan <- fmt.Errorf("no progress (enumeration or downloads) for 20 minutes, stopping sync"):
+					case s.globalErrChan <- fmt.Errorf("no progress (enumeration, or downloads while items keep failing) for 20 minutes, stopping sync"):
 					default:
 					}
 					cancel()
@@ -2116,6 +2154,7 @@ func (s *Session) resync(ctx context.Context) error {
 			}
 			lastSyncedCount = syncedCount
 			lastDownloadedCount = downloadedCount
+			lastFailedSkips = failedSkips
 		}
 	}(ctx)
 
@@ -2296,6 +2335,17 @@ syncAllLoop:
 	return nil
 }
 
+// noProgress tells whether a one-minute interval of the sync made no progress:
+// nothing was downloaded and either nothing was enumerated, or items were only
+// skipped because they failed (a worker that skips everything keeps enumeration
+// moving, which must not hide a wedged page).
+func noProgress(lastSynced, synced, lastDownloaded, downloaded int, lastFailedSkips, failedSkips uint64) bool {
+	if downloaded != lastDownloaded {
+		return false
+	}
+	return synced == lastSynced || failedSkips != lastFailedSkips
+}
+
 func (s *Session) isNewItem(log zerolog.Logger, imageId string, markFound bool) (bool, error) {
 	if _, exists := s.foundItems.Load(imageId); exists {
 		return false, nil
@@ -2347,50 +2397,51 @@ func (s *Session) downloadWorker(workerId int, jobs <-chan Job, resultChan chan<
 				isConsecutive = true
 				if errors.Is(err, errAbortBatch) {
 					break
-				} else if err != nil && !errors.Is(err, errAlreadyDownloaded) && !errors.Is(err, errStillProcessing) && !errors.Is(err, errCouldNotLoadPhoto) {
+				} else if err != nil && !errors.Is(err, errAlreadyDownloaded) && !errors.Is(err, errStillProcessing) {
 					if isRunLevelError(ctx, err) {
+						s.captureFatal(ctx, err)
 						errChan <- err
 						return
 					}
 					if signedOut(ctx) {
-						errChan <- fmt.Errorf("%w (item %s: %v)", errSignedOut, imageId, err)
+						err = fmt.Errorf("%w (item %s: %v)", errSignedOut, imageId, err)
+						s.captureFatal(ctx, err)
+						errChan <- err
 						return
 					}
 					// Item-level failure: skip it, the files were already removed so a
 					// later run retries it. Only a streak of failures ends the run.
+					// Google's SPA hangs on certain photos (a Google bug): those have
+					// their own, higher limit. Items that already failed in an earlier
+					// run are retried but don't count, so a few permanent failures
+					// cannot block the items after them.
 					s.skipItem(log, imageId, err)
-					if streak := s.failures.fail(); streak >= *maxFailuresFlag {
-						errChan <- fmt.Errorf("%d consecutive items failed, last one %s: %w", streak, imageId, err)
-						return
+					if !s.failed.failedBefore(imageId) {
+						streak, limit := s.failures.fail(), *maxFailuresFlag
+						if errors.Is(err, errCouldNotLoadPhoto) {
+							streak, limit = s.loadFailures.fail(), 4**maxFailuresFlag
+						}
+						if streak >= limit {
+							err = fmt.Errorf("%d consecutive items failed, last one %s: %w", streak, imageId, err)
+							s.captureFatal(ctx, err)
+							errChan <- err
+							return
+						}
 					}
-					// A late download event from the failed item must not be taken for the next one.
-					select {
-					case <-downloadChan:
-					default:
-					}
+					s.afterSkip(downloadChan)
 					isConsecutive = false
 					downloadedItemId = ""
-				} else if errors.Is(err, errAlreadyDownloaded) || errors.Is(err, errStillProcessing) || errors.Is(err, errCouldNotLoadPhoto) {
+				} else if err != nil {
 					if errors.Is(err, errStillProcessing) {
 						// Old highlight videos are no longer available
 						log.Info().Msg("skipping generated highlight video that Google cannot be downloaded")
-						isConsecutive = false
-					} else if errors.Is(err, errCouldNotLoadPhoto) {
-						// Google's SPA hangs on certain photos (a Google bug).
-						// Skip rather than killing the whole sync; cleanup of
-						// any partial files was already done in
-						// downloadAndProcessItem so retrying on a future run
-						// will try the item again.
-						if signedOut(ctx) {
-							errChan <- fmt.Errorf("%w (item %s: %v)", errSignedOut, imageId, err)
-							return
-						}
-						s.skipItem(log, imageId, err)
 						isConsecutive = false
 					}
 					downloadedItemId = ""
 				} else if downloadedItemId != "" {
 					s.failures.reset()
+					s.loadFailures.reset()
+					s.failed.clear(downloadedItemId)
 				}
 				resultChan <- downloadedItemId
 			}

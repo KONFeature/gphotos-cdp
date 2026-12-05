@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ func TestIsRunLevelError(t *testing.T) {
 		{"deadline exceeded on an item", live, fmt.Errorf("x: %w", context.DeadlineExceeded), false},
 		{"context canceled", live, fmt.Errorf("x: %w", context.Canceled), true},
 		{"worker context done", canceled, errors.New("whatever"), true},
+		{"disk full", live, fmt.Errorf("write: %w", syscall.ENOSPC), true},
 		{"signed out", live, fmt.Errorf("x: %w", errSignedOut), true},
 		{"from date reached", live, errPhotoTakenBeforeFromDate, true},
 		{"chromedp channel closed", live, fmt.Errorf("x: %w", chromedp.ErrChannelClosed), true},
@@ -208,5 +210,37 @@ func TestIsSyncStop(t *testing.T) {
 	}
 	if isSyncStop(errors.New("other")) || isSyncStop(nil) {
 		t.Error("other errors must not stop the sync cleanly")
+	}
+}
+
+func TestAfterSkipDrainsStaleDownloads(t *testing.T) {
+	s := &Session{}
+	ch := make(chan NewDownload, 3)
+	ch <- NewDownload{GUID: "a"}
+	ch <- NewDownload{GUID: "b"}
+	s.afterSkip(ch)
+	if len(ch) != 0 {
+		t.Errorf("%d stale downloads left", len(ch))
+	}
+}
+
+func TestNoProgress(t *testing.T) {
+	tests := []struct {
+		name                               string
+		lastSynced, synced, lastDown, down int
+		lastFailed, failed                 uint64
+		want                               bool
+	}{
+		{"enumeration moves", 10, 20, 0, 0, 0, 0, false},
+		{"all existing items, nothing to do", 10, 50, 3, 3, 0, 0, false},
+		{"downloads move", 10, 10, 3, 4, 0, 0, false},
+		{"nothing moves", 10, 10, 3, 3, 0, 0, true},
+		{"only skips: enumeration moves but every item fails", 10, 30, 3, 3, 5, 25, true},
+		{"skips with a download", 10, 30, 3, 4, 5, 25, false},
+	}
+	for _, tt := range tests {
+		if got := noProgress(tt.lastSynced, tt.synced, tt.lastDown, tt.down, tt.lastFailed, tt.failed); got != tt.want {
+			t.Errorf("%s: noProgress = %v, want %v", tt.name, got, tt.want)
+		}
 	}
 }
