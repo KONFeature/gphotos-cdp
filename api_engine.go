@@ -73,16 +73,17 @@ func apiWorkers(explicit bool, flagValue int64) int {
 	return w
 }
 
-// sessionCheck reports gperr.ErrSignedOut when the main page of ctx is on a
-// sign-in page.
+// sessionCheck applies the shared stop-page classifier to the main page of ctx:
+// gperr.ErrSignedOut for sign-in pages, gperr.ErrBlocked for captcha, "sorry" and
+// "unusual traffic" pages. An unreadable page is not evidence of either.
 func sessionCheck(ctx context.Context) error {
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	var location string
-	if err := chromedp.Run(cctx, chromedp.Location(&location)); err != nil {
-		return nil // an unreadable page is not evidence of a signed-out session
+	var st [2]string
+	if err := chromedp.Run(cctx, chromedp.Evaluate(`[location.href, document.title]`, &st)); err != nil {
+		return nil
 	}
-	return gperr.ClassifyLocation(location)
+	return gperr.ClassifyPage(st[0], st[1])
 }
 
 // runAPIEngine runs -list, -albums or a sync with the api engine. ctx is the
@@ -122,6 +123,7 @@ func (s *Session) runAPIEngine(ctx, startupCtx context.Context, workers int) (en
 		StartTimeout: 90 * time.Second,
 		StallTimeout: 90 * time.Second,
 		Logger:       log.Logger,
+		DiskLow:      func() bool { return engine.DiskAlmostFull(s.downloadDir) },
 	})
 	if err != nil {
 		return sum, fmt.Errorf("%w: %w", errAPIUnavailable, err)
@@ -155,17 +157,36 @@ func (s *Session) handleAPIResult(ctx context.Context, mode string, sum engine.S
 	if err == nil {
 		return false
 	}
-	if shouldFallBack(mode, *listFlag || *albumsFlag, sum, err) {
+	fallback, err = decideFallback(ctx, mode, *listFlag || *albumsFlag, sum, err, sessionCheck)
+	if fallback {
 		log.Error().Err(err).Msg("API ENGINE UNUSABLE, falling back to the slow DOM engine for this run")
 		return true
 	}
-	captureScreenshot(ctx, filepath.Join(s.downloadDir, "error"))
+	// On the api path no error.html is written: the page holds session tokens.
+	captureScreenshot(ctx, filepath.Join(s.downloadDir, "error"), false)
 	if errors.Is(err, gperr.ErrSignedOut) {
 		// The wrapper greps for "login failed".
 		log.Fatal().Msg(signedOutMessage(err))
 	}
+	if errors.Is(err, gperr.ErrBlocked) {
+		log.Fatal().Msgf("stopping: Google is blocking the session, not retrying: %v", err)
+	}
 	log.Fatal().Msgf("failure during api sync: %v", err)
 	return false
+}
+
+// decideFallback applies shouldFallBack, then looks at the page again: the DOM
+// engine would crawl a tab that may be on a sign-in or block page by now, so it
+// never takes over when the check fails. In that case the returned error is the
+// check's (wrapping gperr.ErrSignedOut or gperr.ErrBlocked) and fallback is false.
+func decideFallback(ctx context.Context, mode string, listing bool, sum engine.Summary, err error, check func(context.Context) error) (bool, error) {
+	if !shouldFallBack(mode, listing, sum, err) {
+		return false, err
+	}
+	if serr := check(ctx); serr != nil {
+		return false, fmt.Errorf("%w (the api engine had failed with: %v)", serr, err)
+	}
+	return true, err
 }
 
 func shouldFallBack(mode string, listing bool, sum engine.Summary, err error) bool {

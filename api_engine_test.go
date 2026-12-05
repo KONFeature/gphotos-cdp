@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -90,6 +93,105 @@ func TestFailedLineFormatMatchesDOMEngine(t *testing.T) {
 	for _, msg := range []string{"plain", "tabs\tand\nnewlines  and   spaces", " padded "} {
 		if got, want := engine.FormatFailedLine("AF1QipTEST0001", when, msg), formatFailedLine("AF1QipTEST0001", when, msg); got != want {
 			t.Errorf("api %q != dom %q", got, want)
+		}
+	}
+}
+
+func TestFallbackNeverHappensWhenThePageIsAStopPage(t *testing.T) {
+	drift := fmt.Errorf("list page 0: %w", gperr.ErrSchemaDrift)
+	for name, check := range map[string]func(context.Context) error{
+		"signed out": func(context.Context) error {
+			return fmt.Errorf("%w (at accounts.google.com/v3/signin)", gperr.ErrSignedOut)
+		},
+		"blocked": func(context.Context) error { return fmt.Errorf("%w (sorry page)", gperr.ErrBlocked) },
+	} {
+		fallback, err := decideFallback(context.Background(), engineAuto, false, engine.Summary{}, drift, check)
+		if fallback {
+			t.Errorf("%s: fell back to the DOM engine", name)
+		}
+		if !errors.Is(err, gperr.ErrSignedOut) && !errors.Is(err, gperr.ErrBlocked) {
+			t.Errorf("%s: the stop condition was lost: %v", name, err)
+		}
+	}
+	checked := 0
+	healthy := func(context.Context) error { checked++; return nil }
+	if fallback, _ := decideFallback(context.Background(), engineAuto, false, engine.Summary{}, drift, healthy); !fallback || checked != 1 {
+		t.Errorf("healthy page: fallback=%v checked=%d", fallback, checked)
+	}
+	// no fallback wanted: the page is not even looked at
+	if fallback, err := decideFallback(context.Background(), engineAPI, false, engine.Summary{}, drift, healthy); fallback || err != drift || checked != 1 {
+		t.Errorf("api mode: %v %v %d", fallback, err, checked)
+	}
+}
+
+func TestLoginBlockedFailsAtOnceHeadlessWithoutEmail(t *testing.T) {
+	for _, loc := range []string{
+		"https://accounts.google.com/v3/signin/accountchooser?x=1",
+		"https://accounts.google.com/v3/signin/identifier",
+		"https://accounts.google.com/",
+		"https://accounts.google.fr/signin",
+	} {
+		if err := loginBlocked(loc, true, ""); err == nil || strings.Contains(err.Error(), "login failed login failed") {
+			t.Errorf("%s: %v", loc, err)
+		}
+		if err := loginBlocked(loc, true, "me@example.test"); err != nil {
+			t.Errorf("with an email the flow may proceed: %v", err)
+		}
+		if err := loginBlocked(loc, false, ""); err != nil {
+			t.Errorf("not headless: %v", err)
+		}
+	}
+	for _, loc := range []string{"https://photos.google.com/", "https://www.google.com/photos/about/", "::bad"} {
+		if err := loginBlocked(loc, true, ""); err != nil {
+			t.Errorf("%s: %v", loc, err)
+		}
+	}
+}
+
+func TestLoginStepsRunAtMostOnce(t *testing.T) {
+	var l loginSteps
+	for _, step := range []string{"signinchooser", "accountchooser", "email", "password"} {
+		if !l.can(step) || !l.once(step) {
+			t.Errorf("%s: first use refused", step)
+		}
+		if l.can(step) || l.once(step) {
+			t.Errorf("%s: second use allowed", step)
+		}
+	}
+	if loginTimeout != 2*time.Minute {
+		t.Errorf("login timeout %v", loginTimeout)
+	}
+}
+
+func TestErrorFilesArePrivateAndScriptsAreStripped(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "error.png")
+	if err := os.WriteFile(p, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(p, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := os.Stat(p)
+	if st.Mode().Perm() != 0o600 {
+		t.Errorf("mode %v, want 0600", st.Mode().Perm())
+	}
+	for _, want := range []string{"script", "noscript", "input[type=hidden]", "outerHTML"} {
+		if !strings.Contains(stripScriptsJS, want) {
+			t.Errorf("the HTML dump does not handle %q", want)
+		}
+	}
+}
+
+func TestIsSignedOutLocationUsesTheSharedClassifier(t *testing.T) {
+	for loc, want := range map[string]bool{
+		"https://accounts.google.com/v3/signin/identifier": true,
+		"https://www.google.com/sorry/index":               true,
+		"https://www.google.com/recaptcha/api2/anchor":     true,
+		"https://photos.google.com/":                       false,
+	} {
+		if got := isSignedOutLocation(loc); got != want {
+			t.Errorf("%s: %v", loc, got)
 		}
 	}
 }

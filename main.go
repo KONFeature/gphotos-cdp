@@ -58,6 +58,8 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
+
+	"github.com/spraot/gphotos-cdp/internal/gperr"
 )
 
 var (
@@ -404,8 +406,7 @@ func isRunLevelError(ctx context.Context, err error) bool {
 
 // isSignedOutLocation reports whether a page URL is a Google sign-in page.
 func isSignedOutLocation(location string) bool {
-	u, err := url.Parse(location)
-	return err == nil && u.Hostname() == "accounts.google.com"
+	return gperr.ClassifyLocation(location) != nil
 }
 
 // recordFailedItem appends one line (item id, timestamp, error) to <dir>/.failed.
@@ -449,7 +450,7 @@ func (s *Session) captureFatal(ctx context.Context, err error) {
 	if isSyncStop(err) || ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return
 	}
-	captureScreenshot(ctx, filepath.Join(s.downloadDir, "error"))
+	captureScreenshot(ctx, filepath.Join(s.downloadDir, "error"), true)
 }
 
 // signedOut reports whether the worker's tab is on a Google sign-in page.
@@ -675,16 +676,26 @@ func (s *Session) login(ctx context.Context) error {
 		// authenticated.
 		chromedp.ActionFunc(func(ctx context.Context) error {
 			tick := 2 * time.Second
-			timeout := time.Now().Add(2 * time.Minute)
+			deadline := time.Now().Add(loginTimeout)
+			steps := &loginSteps{}
 			var location string
 			for {
+				// Every branch below ends in a sleep and a new turn of this loop: the
+				// deadline is checked here, so no branch can outlive it.
+				if time.Now().After(deadline) {
+					return errors.New("timeout waiting for authentication")
+				}
 				if err := chromedp.Location(&location).Do(ctx); err != nil {
 					return err
 				}
 				if strings.HasPrefix(location, gphotosUrl) {
 					return nil
 				}
-				if strings.Contains(location, "signinchooser") {
+				if err := loginBlocked(location, *headlessFlag, os.Getenv("GPHOTOS_EMAIL")); err != nil {
+					captureScreenshot(ctx, filepath.Join(s.downloadDir, "error"), false)
+					return err
+				}
+				if strings.Contains(location, "signinchooser") && steps.once("signinchooser") {
 					userIndex := 0
 					if s.userPath != "" {
 						userIndex, _ = strconv.Atoi(s.userPath[2:])
@@ -695,7 +706,7 @@ func (s *Session) login(ctx context.Context) error {
 					time.Sleep(tick)
 					continue
 				}
-				if strings.Contains(location, "accountchooser") {
+				if strings.Contains(location, "accountchooser") && steps.once("accountchooser") {
 					// Google's "Choose an account" page
 					// (v3/signin/accountchooser): a remembered-but-signed-out
 					// account. Click the tile whose data-identifier matches
@@ -732,7 +743,7 @@ func (s *Session) login(ctx context.Context) error {
 					time.Sleep(tick)
 					continue
 				}
-				if strings.Contains(location, "signin/shadowdisambiguate") {
+				if strings.Contains(location, "signin/shadowdisambiguate") && steps.once("shadowdisambiguate") {
 					// Option to continue with workspace account or private. If we see this, we assume the user wants to
 					// use the first account listed. We can improve this later
 					profileindex := os.Getenv("GPHOTOS_PROFILE_INDEX")
@@ -745,7 +756,7 @@ func (s *Session) login(ctx context.Context) error {
 					time.Sleep(tick)
 					continue
 				}
-				if strings.Contains(location, "signin/confirmidentifier") {
+				if strings.Contains(location, "signin/confirmidentifier") && steps.once("confirmidentifier") {
 					// Click Next button
 					if err := chromedp.Click(`div#identifierNext button`, chromedp.ByQuery).Do(ctx); err != nil {
 						return err
@@ -756,7 +767,7 @@ func (s *Session) login(ctx context.Context) error {
 				if strings.Contains(location, "signin/rejected") {
 					return errors.New("google rejected automated login")
 				}
-				if strings.Contains(location, "signin/speedbump/passkeyenrollment") && loc.NotNow != "" {
+				if strings.Contains(location, "signin/speedbump/passkeyenrollment") && loc.NotNow != "" && steps.once("passkeyenrollment") {
 					// skip passkey enrollment, press "Not now" button
 					if err := chromedp.Click(`//button//span[contains(text(), loc.NotNow)]`, chromedp.BySearch).Do(ctx); err != nil {
 						return err
@@ -766,13 +777,13 @@ func (s *Session) login(ctx context.Context) error {
 				}
 				var nodes []*cdp.Node
 				email := os.Getenv("GPHOTOS_EMAIL")
-				if email != "" {
+				if email != "" && steps.can("email") {
 					email_node := "#identifierId:not([type=hidden])"
 					log.Debug().Msgf("checking for email node: %s", email_node)
 					if err := chromedp.Nodes(email_node, &nodes, chromedp.ByQuery, chromedp.AtLeast(0)).Do(ctx); err != nil {
 						return err
 					}
-					if len(nodes) > 0 {
+					if len(nodes) > 0 && steps.once("email") {
 						log.Info().Msgf("logging in with user email: %s", email)
 						if err := chromedp.SendKeys(email_node, email+kb.Enter).Do(ctx); err != nil {
 							return err
@@ -782,13 +793,13 @@ func (s *Session) login(ctx context.Context) error {
 					}
 				}
 				password := os.Getenv("GPHOTOS_PASSWORD")
-				if password != "" {
+				if password != "" && steps.can("password") {
 					password_node := "input[name=Passwd]"
 					log.Debug().Msgf("checking for password node: %s", password_node)
 					if err := chromedp.Nodes(password_node, &nodes, chromedp.ByQuery, chromedp.AtLeast(0)).Do(ctx); err != nil {
 						return err
 					}
-					if len(nodes) > 0 {
+					if len(nodes) > 0 && steps.once("password") {
 						log.Info().Msgf("logging in with user password")
 						if err := chromedp.SendKeys(password_node, password+kb.Enter).Do(ctx); err != nil {
 							return err
@@ -798,11 +809,8 @@ func (s *Session) login(ctx context.Context) error {
 					}
 				}
 				if *headlessFlag {
-					captureScreenshot(ctx, filepath.Join(s.downloadDir, "error"))
+					captureScreenshot(ctx, filepath.Join(s.downloadDir, "error"), false)
 					return errors.New("authentication not possible in -headless mode, see error.png (URL=" + location + ")")
-				}
-				if time.Now().After(timeout) {
-					return errors.New("timeout waiting for authentication")
 				}
 				log.Debug().Msgf("not yet authenticated, at: %v", location)
 				time.Sleep(tick)
@@ -813,6 +821,44 @@ func (s *Session) login(ctx context.Context) error {
 			return nil
 		}),
 	)
+}
+
+// loginTimeout bounds the whole login flow, in every branch.
+const loginTimeout = 2 * time.Minute
+
+// loginSteps remembers which login steps were taken: each chooser, email or
+// password step runs at most once, so a page that does not advance cannot make
+// the tool click or type in a loop.
+type loginSteps struct{ done map[string]bool }
+
+// once reports whether the step was not taken yet, and marks it taken.
+func (l *loginSteps) once(name string) bool {
+	if l.done == nil {
+		l.done = map[string]bool{}
+	}
+	if l.done[name] {
+		return false
+	}
+	l.done[name] = true
+	return true
+}
+
+// can reports whether the step was not taken yet.
+func (l *loginSteps) can(name string) bool { return !l.done[name] }
+
+// loginBlocked fails at once, without any click, when the profile is not signed
+// in and nothing could sign it in: a headless run without GPHOTOS_EMAIL that
+// lands on any accounts.google.com page. The message starts with "login failed"
+// (via the caller) because a wrapper greps for it.
+func loginBlocked(location string, headless bool, email string) error {
+	if !headless || email != "" {
+		return nil
+	}
+	u, err := url.Parse(location)
+	if err != nil || !strings.HasPrefix(strings.ToLower(u.Hostname()), "accounts.google.") {
+		return nil
+	}
+	return fmt.Errorf("the Google session is signed out and -headless without GPHOTOS_EMAIL cannot sign in (at %s%s), see error.png", u.Hostname(), u.Path)
 }
 
 func (s *Session) getLocale(ctx context.Context) (string, error) {
@@ -851,7 +897,18 @@ func (s *Session) getLocale(ctx context.Context) (string, error) {
 	return locale, nil
 }
 
-func captureScreenshot(ctx context.Context, filePath string) {
+// stripScriptsJS returns the page HTML without any <script>/<noscript> content and
+// hidden inputs: the page's WIZ_global_data (session tokens such as SNlM0e and
+// FdrFJe) and inline JSON live in scripts, anti-forgery tokens in hidden inputs.
+const stripScriptsJS = `(() => {
+  const c = document.documentElement.cloneNode(true);
+  c.querySelectorAll('script, noscript, input[type=hidden]').forEach(n => n.remove());
+  return c.outerHTML;
+})()`
+
+// captureScreenshot writes <filePath>.png and, when withHTML, <filePath>.html (scripts
+// and hidden inputs stripped, see stripScriptsJS), both readable by the owner only.
+func captureScreenshot(ctx context.Context, filePath string, withHTML bool) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
@@ -860,17 +917,28 @@ func captureScreenshot(ctx context.Context, filePath string) {
 	log.Trace().Msgf("saving screenshot to %v", filePath+".png")
 	if err := chromedp.Run(ctx, chromedp.CaptureScreenshot(&buf)); err != nil {
 		log.Err(err).Msgf("failed to capture screenshot: %v", err)
-	} else if err := os.WriteFile(filePath+".png", buf, os.FileMode(0666)); err != nil {
+	} else if err := writePrivateFile(filePath+".png", buf); err != nil {
 		log.Err(err).Msgf("failed to write screenshot: %v", err)
 	}
+	if !withHTML {
+		return
+	}
 
-	// Dump the HTML to a file
 	var html string
-	if err := chromedp.Run(ctx, chromedp.OuterHTML("html", &html, chromedp.ByQuery)); err != nil {
+	if err := chromedp.Run(ctx, chromedp.Evaluate(stripScriptsJS, &html)); err != nil {
 		log.Err(err).Msgf("failed to get HTML: %v", err)
-	} else if err := os.WriteFile(filePath+".html", []byte(html), 0640); err != nil {
+	} else if err := writePrivateFile(filePath+".html", []byte(html)); err != nil {
 		log.Err(err).Msgf("failed to write HTML: %v", err)
 	}
+}
+
+// writePrivateFile writes data with mode 0600, also when the file already exists
+// with looser permissions.
+func writePrivateFile(path string, data []byte) error {
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }
 
 // firstNav does either of:
@@ -1454,7 +1522,7 @@ func (s *Session) getPhotoData(ctx context.Context, log zerolog.Logger, imageId 
 			readCancel()
 			if err != nil {
 				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-					// A slow page: try again. The 45 s and 200 s limits below end the item.
+					// A slow page: try again. The 90 s and 200 s limits below end the item.
 					log.Debug().Msg("reading photo data timed out, will retry")
 					return nil
 				}
@@ -2301,7 +2369,7 @@ syncAllLoop:
 			}
 			chromedp.WaitReady("body", chromedp.ByQuery).Do(ctx)
 			if err := setScrollPosition(ctx, sliderPos); err != nil {
-				captureScreenshot(ctx, filepath.Join(s.downloadDir, "error"))
+				captureScreenshot(ctx, filepath.Join(s.downloadDir, "error"), true)
 				return fmt.Errorf("error getting slider position, %w, followed by error when attempting to recover, %v", scrollErr, err)
 			}
 		}
