@@ -4,9 +4,10 @@
 // Chrome writes each download to <Dir>/<GUID> (Browser.setDownloadBehavior
 // allowAndName) and reports it with downloadWillBegin / downloadProgress
 // events. The manager registers the URL it is about to trigger, then binds the
-// GUID of the downloadWillBegin whose URL matches. It never attributes by
-// order: an event that matches no pending request, or more than one, is
-// cancelled and its file removed.
+// GUID of the downloadWillBegin that matches it. It never attributes by order:
+// an event that matches no pending request, or more than one, is cancelled and
+// its file removed. A matched download must also announce the file name the
+// caller expects, otherwise it is cancelled and the fetch fails.
 package dlmgr
 
 import (
@@ -22,29 +23,37 @@ import (
 
 	"github.com/chromedp/cdproto/browser"
 	"github.com/rs/zerolog"
+	"golang.org/x/text/unicode/norm"
+
+	"github.com/spraot/gphotos-cdp/internal/gperr"
 )
 
 var (
-	// ErrStartTimeout: Chrome never reported the download after the trigger.
+	// ErrStartTimeout: Chrome never reported the download after the trigger
+	// (or the trigger itself failed or timed out).
 	ErrStartTimeout = errors.New("download did not start")
-	// ErrStalled: the download began but received no new bytes in time.
+	// ErrStalled: the download began but received no new bytes in time, or
+	// fewer than MinBytesPerWindow in a whole window.
 	ErrStalled = errors.New("download stalled")
 	// ErrInterrupted: Chrome cancelled or interrupted the download (this is
 	// also how HTTP errors on the download request surface).
 	ErrInterrupted = errors.New("download interrupted by the browser")
 	// ErrBadFile: the completed file is empty or does not have the announced size.
 	ErrBadFile = errors.New("downloaded file is empty or has the wrong size")
+	// ErrNameMismatch: Chrome announced another file name than the expected one.
+	ErrNameMismatch = errors.New("downloaded file name is not the expected one")
 	// ErrInFlight: another fetch of the same resource is already waiting for
 	// its download to begin, so events could not be told apart.
 	ErrInFlight = errors.New("same download already in flight")
+	// ErrBadURL: the URL is not an https URL on an allowed Google host.
+	ErrBadURL = errors.New("download URL not allowed")
 	// ErrClosed: the manager was closed.
 	ErrClosed = errors.New("download manager closed")
 )
 
-// Trigger makes Chrome start downloading url. slot identifies the helper tab
-// the fetch owns (0..Slots-1); no two concurrent fetches share a slot. It
-// returns once the request was issued, not when the download ends.
-type Trigger func(ctx context.Context, slot int, url string) error
+// Trigger makes Chrome start downloading url. It returns once the request was
+// issued, not when the download ends.
+type Trigger func(ctx context.Context, url string) error
 
 // CancelFunc cancels the Chrome download with this GUID.
 type CancelFunc func(ctx context.Context, guid string) error
@@ -54,7 +63,11 @@ type Config struct {
 	Dir          string        // where Chrome writes <GUID> files (the download tmp dir)
 	Slots        int           // concurrent downloads (default 4)
 	StartTimeout time.Duration // trigger to downloadWillBegin (default 60s)
-	StallTimeout time.Duration // no new bytes for this long cancels the download (default 60s)
+	StallTimeout time.Duration // no new bytes for this long cancels the download (default 90s)
+	// MinBytesPerWindow: a download that received fewer bytes than this in a
+	// whole StallTimeout window is cancelled, so a trickle cannot hold a slot
+	// forever (default 64 KiB).
+	MinBytesPerWindow int64
 	// After BackoffAfter consecutive failed fetches (default 3), each new
 	// fetch first waits BackoffBase, doubling per further failure up to BackoffMax.
 	BackoffAfter int
@@ -62,9 +75,21 @@ type Config struct {
 	BackoffMax   time.Duration // default 60s
 	Trigger      Trigger
 	Cancel       CancelFunc
-	// OnClose, if set, runs once from Close (e.g. to close helper tabs).
+	// OnClose, if set, runs once from Close.
 	OnClose func()
 	Logger  zerolog.Logger
+}
+
+// Request describes one download.
+type Request struct {
+	URL string
+	// ExpectName is the file name Chrome must announce (content-disposition),
+	// compared after NFC normalisation and tolerating Chrome's replacement of
+	// characters by '_'. Empty disables the check.
+	ExpectName string
+	// AnyExt ignores the extension in that comparison (an edited photo may
+	// come in another format than the original).
+	AnyExt bool
 }
 
 // Result is a completed download, waiting in the tmp dir.
@@ -82,10 +107,12 @@ const (
 	stateBegun
 	stateCompleted
 	stateCanceled
+	stateMismatch
 )
 
 type download struct {
-	url    string
+	req    Request
+	pwu    bool // the original of an edited item: redirects to rd-pwu/<other token>
 	notify chan struct{}
 	// below guarded by Manager.mu
 	state     state
@@ -106,19 +133,24 @@ type earlyEvent struct {
 // HandleEvent.
 type Manager struct {
 	cfg   Config
-	slots chan int
+	slots chan struct{}
+	pwu   chan struct{} // at most one pwu request in flight: its redirect target is matched by pattern
 
 	mu       sync.Mutex
 	pending  map[*download]struct{} // triggered, no downloadWillBegin matched yet
 	byGUID   map[string]*download   // bound and not yet finished
 	early    map[string]earlyEvent  // progress seen before its downloadWillBegin
-	dead     map[string]struct{}    // GUIDs we cancelled: remove their file when Chrome reports the end
+	dead     map[string]time.Time   // GUIDs we cancelled: remove their file when Chrome reports the end
 	finished map[string]struct{}    // GUIDs handed to the caller: ignore late events
 	closed   bool
 	failures int // consecutive failed fetches
 }
 
-const earlyTTL = 30 * time.Second
+const (
+	earlyTTL = 30 * time.Second
+	deadTTL  = 10 * time.Minute
+	mapCap   = 1000
+)
 
 // New creates a Manager. cfg.Dir, cfg.Trigger and cfg.Cancel are required.
 func New(cfg Config) *Manager {
@@ -129,7 +161,10 @@ func New(cfg Config) *Manager {
 		cfg.StartTimeout = 60 * time.Second
 	}
 	if cfg.StallTimeout <= 0 {
-		cfg.StallTimeout = 60 * time.Second
+		cfg.StallTimeout = 90 * time.Second
+	}
+	if cfg.MinBytesPerWindow <= 0 {
+		cfg.MinBytesPerWindow = 64 << 10
 	}
 	if cfg.BackoffAfter <= 0 {
 		cfg.BackoffAfter = 3
@@ -142,15 +177,13 @@ func New(cfg Config) *Manager {
 	}
 	m := &Manager{
 		cfg:      cfg,
-		slots:    make(chan int, cfg.Slots),
+		slots:    make(chan struct{}, cfg.Slots),
+		pwu:      make(chan struct{}, 1),
 		pending:  map[*download]struct{}{},
 		byGUID:   map[string]*download{},
 		early:    map[string]earlyEvent{},
-		dead:     map[string]struct{}{},
+		dead:     map[string]time.Time{},
 		finished: map[string]struct{}{},
-	}
-	for i := 0; i < cfg.Slots; i++ {
-		m.slots <- i
 	}
 	return m
 }
@@ -158,23 +191,117 @@ func New(cfg Config) *Manager {
 // Slots returns the number of concurrent downloads.
 func (m *Manager) Slots() int { return m.cfg.Slots }
 
-// Fetch triggers the download of url and blocks until Chrome completed it,
+// ValidateDownloadURL accepts only https URLs without user info or port on
+// *.googleusercontent.com or lh3.google.com. URLs come from parsed network
+// responses and end up in a page click: nothing else may get through.
+func ValidateDownloadURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%w: unparsable", ErrBadURL)
+	}
+	if u.Scheme != "https" || u.Opaque != "" {
+		return fmt.Errorf("%w: scheme %q", ErrBadURL, u.Scheme)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%w: user info", ErrBadURL)
+	}
+	if u.Port() != "" {
+		return fmt.Errorf("%w: port", ErrBadURL)
+	}
+	if !allowedHost(u.Hostname()) {
+		return fmt.Errorf("%w: host %q", ErrBadURL, u.Hostname())
+	}
+	return nil
+}
+
+func allowedHost(h string) bool {
+	h = strings.ToLower(h)
+	return h == "lh3.google.com" || strings.HasSuffix(h, ".googleusercontent.com")
+}
+
+// isPwuRequest: lh3.google.com/pwu/<token> redirects to
+// <host>.googleusercontent.com/rd-pwu/<another token>=..., so the event URL
+// cannot be compared with the request.
+func isPwuRequest(u *url.URL) bool {
+	return strings.EqualFold(u.Hostname(), "lh3.google.com") && strings.HasPrefix(u.EscapedPath(), "/pwu/")
+}
+
+func isRdPwu(u *url.URL) bool {
+	return strings.HasSuffix(strings.ToLower(u.Hostname()), ".googleusercontent.com") && strings.HasPrefix(u.EscapedPath(), "/rd-pwu/")
+}
+
+// sameResource compares scheme, host and path (query and fragment ignored).
+func sameResource(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host) && a.EscapedPath() == b.EscapedPath()
+}
+
+func (d *download) matches(ev *url.URL) bool {
+	if req, err := url.Parse(d.req.URL); err == nil && sameResource(req, ev) {
+		return true
+	}
+	return d.pwu && isRdPwu(ev)
+}
+
+// namesMatch compares the announced and the expected file name.
+func namesMatch(expected, got string, anyExt bool) bool {
+	e, g := norm.NFC.String(expected), norm.NFC.String(got)
+	if anyExt {
+		e, g = strings.TrimSuffix(e, filepath.Ext(e)), strings.TrimSuffix(g, filepath.Ext(g))
+	}
+	cmp := func(e, g string) bool {
+		if e == g {
+			return true
+		}
+		re, rg := []rune(e), []rune(g)
+		if len(re) != len(rg) {
+			return false
+		}
+		for i := range re {
+			// Chrome replaces characters it cannot keep by '_'.
+			if re[i] != rg[i] && rg[i] != '_' {
+				return false
+			}
+		}
+		return true
+	}
+	if cmp(e, g) {
+		return true
+	}
+	if dec, err := url.QueryUnescape(e); err == nil && cmp(dec, g) {
+		return true
+	}
+	return false
+}
+
+// Fetch triggers the download of req.URL and blocks until Chrome completed it,
 // returning the file in the tmp dir. On any error nothing is left in the tmp
 // dir and the Chrome download is cancelled. The caller owns the file of a
 // successful Result (see Discard).
-func (m *Manager) Fetch(ctx context.Context, rawURL string) (Result, error) {
+func (m *Manager) Fetch(ctx context.Context, req Request) (Result, error) {
+	if err := ValidateDownloadURL(req.URL); err != nil {
+		return Result{}, err
+	}
+	pu, _ := url.Parse(req.URL)
 	if err := m.backoff(ctx); err != nil {
 		return Result{}, err
 	}
-	var slot int
+	m.prune()
+	if isPwuRequest(pu) {
+		select {
+		case m.pwu <- struct{}{}:
+		case <-ctx.Done():
+			return Result{}, ctx.Err()
+		}
+		defer func() { <-m.pwu }()
+	}
 	select {
-	case slot = <-m.slots:
+	case m.slots <- struct{}{}:
 	case <-ctx.Done():
 		return Result{}, ctx.Err()
 	}
-	defer func() { m.slots <- slot }()
+	defer func() { <-m.slots }()
 
-	res, err := m.fetch(ctx, slot, rawURL)
+	res, err := m.fetch(ctx, req, isPwuRequest(pu))
 	m.mu.Lock()
 	if err == nil {
 		m.failures = 0
@@ -208,24 +335,34 @@ func (m *Manager) backoff(ctx context.Context) error {
 	}
 }
 
-func (m *Manager) fetch(ctx context.Context, slot int, rawURL string) (Result, error) {
-	d := &download{url: rawURL, notify: make(chan struct{}, 1)}
+func (m *Manager) fetch(ctx context.Context, req Request, pwu bool) (Result, error) {
+	d := &download{req: req, pwu: pwu, notify: make(chan struct{}, 1)}
 	if err := m.register(d); err != nil {
 		return Result{}, err
 	}
 
 	tctx, cancel := context.WithTimeout(ctx, m.cfg.StartTimeout)
-	err := m.cfg.Trigger(tctx, slot, rawURL)
+	err := m.cfg.Trigger(tctx, req.URL)
 	cancel()
 	if err != nil {
 		m.abort(d)
-		return Result{}, fmt.Errorf("trigger download: %w", err)
+		if ctx.Err() != nil {
+			return Result{}, ctx.Err()
+		}
+		if errors.Is(err, gperr.ErrSignedOut) || errors.Is(err, gperr.ErrBlocked) {
+			return Result{}, err
+		}
+		// A trigger that failed or timed out while the run is alive is a
+		// failure of this download, not of the run: no %w on the cause.
+		return Result{}, fmt.Errorf("%w: trigger: %v", ErrStartTimeout, err)
 	}
 
 	timer := time.NewTimer(m.cfg.StartTimeout)
 	defer timer.Stop()
 	began := false
 	lastReceived := int64(-1)
+	var windowStart time.Time
+	var windowBytes int64
 	for {
 		snap, closed := m.snapshot(d)
 		if closed {
@@ -239,11 +376,24 @@ func (m *Manager) fetch(ctx context.Context, slot int, rawURL string) (Result, e
 			m.forget(d, false)
 			m.removeFile(snap.guid)
 			return Result{}, fmt.Errorf("%w (%s)", ErrInterrupted, snap.suggested)
+		case stateMismatch:
+			m.abort(d)
+			return Result{}, fmt.Errorf("%w: announced %q, expected %q", ErrNameMismatch, snap.suggested, req.ExpectName)
 		case stateBegun:
-			if !began || snap.received > lastReceived {
+			if !began {
 				began = true
+				windowStart, windowBytes = time.Now(), snap.received
+			}
+			if snap.received > lastReceived {
 				lastReceived = snap.received
 				timer.Reset(m.cfg.StallTimeout)
+			}
+			if time.Since(windowStart) >= m.cfg.StallTimeout {
+				if snap.received-windowBytes < m.cfg.MinBytesPerWindow {
+					m.abort(d)
+					return Result{}, fmt.Errorf("%w (only %d bytes in the last %s)", ErrStalled, snap.received-windowBytes, m.cfg.StallTimeout)
+				}
+				windowStart, windowBytes = time.Now(), snap.received
 			}
 		}
 		select {
@@ -278,7 +428,7 @@ func (m *Manager) register(d *download) error {
 		return ErrClosed
 	}
 	for p := range m.pending {
-		if matchURL(p.url, d.url) {
+		if pu, err := url.Parse(d.req.URL); err == nil && p.matches(pu) {
 			return ErrInFlight
 		}
 	}
@@ -341,7 +491,7 @@ func (m *Manager) abort(d *download) {
 	guid := d.guid
 	if guid != "" {
 		delete(m.byGUID, guid)
-		m.dead[guid] = struct{}{}
+		m.dead[guid] = time.Now()
 	}
 	m.mu.Unlock()
 	if guid != "" {
@@ -363,6 +513,28 @@ func (m *Manager) cancelAndRemove(guid string) {
 func (m *Manager) removeFile(guid string) {
 	if guid != "" {
 		_ = os.Remove(filepath.Join(m.cfg.Dir, guid))
+	}
+}
+
+// prune bounds the bookkeeping maps: entries whose terminal event never came
+// are dropped by age, and by count as a last resort.
+func (m *Manager) prune() {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for g, ev := range m.early {
+		if now.Sub(ev.at) > earlyTTL || len(m.early) > mapCap {
+			delete(m.early, g)
+			if ev.state == stateCompleted || ev.state == stateCanceled {
+				m.removeFile(g)
+			}
+		}
+	}
+	for g, at := range m.dead {
+		if now.Sub(at) > deadTTL || len(m.dead) > mapCap {
+			delete(m.dead, g)
+			m.removeFile(g)
+		}
 	}
 }
 
@@ -405,16 +577,20 @@ func (m *Manager) onBegin(guid, rawURL, suggested string) {
 	}
 	var match *download
 	n := 0
-	for p := range m.pending {
-		if matchURL(p.url, rawURL) {
-			match = p
-			n++
+	evURL, perr := url.Parse(rawURL)
+	hostOK := perr == nil && evURL.Scheme == "https" && allowedHost(evURL.Hostname())
+	if hostOK {
+		for p := range m.pending {
+			if p.matches(evURL) {
+				match = p
+				n++
+			}
 		}
 	}
 	if n != 1 {
-		m.dead[guid] = struct{}{}
+		m.dead[guid] = time.Now()
 		m.mu.Unlock()
-		m.cfg.Logger.Warn().Str("guid", guid).Int("candidates", n).Str("url", redact(rawURL)).
+		m.cfg.Logger.Warn().Str("guid", guid).Int("candidates", n).Bool("host_allowed", hostOK).Str("url", redact(rawURL)).
 			Msg("download matches no single pending request, cancelling it")
 		go m.cancelAndRemove(guid)
 		return
@@ -423,6 +599,9 @@ func (m *Manager) onBegin(guid, rawURL, suggested string) {
 	match.guid = guid
 	match.suggested = suggested
 	match.state = stateBegun
+	if match.req.ExpectName != "" && !namesMatch(match.req.ExpectName, suggested, match.req.AnyExt) {
+		match.state = stateMismatch // the waiting fetch cancels it and fails
+	}
 	m.byGUID[guid] = match
 	if ev, ok := m.early[guid]; ok {
 		delete(m.early, guid)
@@ -458,20 +637,11 @@ func (m *Manager) onProgress(guid string, s state, received, total int64) {
 	if had && (prev.state == stateCompleted || prev.state == stateCanceled) {
 		return
 	}
-	now := time.Now()
-	m.early[guid] = earlyEvent{state: s, received: received, total: total, at: now}
-	for g, ev := range m.early {
-		if now.Sub(ev.at) > earlyTTL {
-			delete(m.early, g)
-			if ev.state == stateCompleted || ev.state == stateCanceled {
-				m.removeFile(g)
-			}
-		}
-	}
+	m.early[guid] = earlyEvent{state: s, received: received, total: total, at: time.Now()}
 }
 
 func applyProgress(d *download, s state, received, total int64) {
-	if d.state == stateCompleted || d.state == stateCanceled {
+	if d.state == stateCompleted || d.state == stateCanceled || d.state == stateMismatch {
 		return
 	}
 	d.state = s
@@ -521,46 +691,11 @@ func (m *Manager) Close() {
 	}
 }
 
-// matchURL reports whether a download that Chrome announces for got belongs to
-// a request for requested. Chrome reports the URL after redirects, so besides
-// an exact match (query and fragment ignored) the opaque media token, the last
-// path segment before any "=size-flags" suffix, may match when it is long
-// enough to be unique.
-func matchURL(requested, got string) bool {
-	a, ta := urlKeys(requested)
-	b, tb := urlKeys(got)
-	if a != "" && a == b {
-		return true
-	}
-	return ta != "" && ta == tb
-}
-
-const minTokenLen = 20
-
-func urlKeys(raw string) (full, token string) {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return raw, ""
-	}
-	full = strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + u.EscapedPath()
-	last := u.EscapedPath()
-	if i := strings.LastIndex(last, "/"); i >= 0 {
-		last = last[i+1:]
-	}
-	if i := strings.Index(last, "="); i >= 0 {
-		last = last[:i]
-	}
-	if len(last) >= minTokenLen {
-		token = last
-	}
-	return full, token
-}
-
 // redact keeps host and path length only: media URLs embed access tokens.
 func redact(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return "(unparsable)"
 	}
-	return fmt.Sprintf("%s (path %d chars)", u.Host, len(u.Path))
+	return fmt.Sprintf("%s (%s, path %d chars)", u.Host, u.Scheme, len(u.Path))
 }

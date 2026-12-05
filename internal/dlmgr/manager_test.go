@@ -3,6 +3,7 @@ package dlmgr
 import (
 	"context"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -25,14 +26,14 @@ type fakeChrome struct {
 	triggered []string
 	cancelled []string
 	cur, max  atomic.Int32
-	onTrigger func(slot int, url string)
+	onTrigger func(url string)
 }
 
 func newFake(t *testing.T, cfg Config) *fakeChrome {
 	t.Helper()
 	f := &fakeChrome{t: t, dir: t.TempDir()}
 	cfg.Dir = f.dir
-	cfg.Trigger = func(ctx context.Context, slot int, url string) error {
+	cfg.Trigger = func(ctx context.Context, url string) error {
 		n := f.cur.Add(1)
 		for {
 			old := f.max.Load()
@@ -45,7 +46,7 @@ func newFake(t *testing.T, cfg Config) *fakeChrome {
 		f.triggered = append(f.triggered, url)
 		f.mu.Unlock()
 		if f.onTrigger != nil {
-			f.onTrigger(slot, url)
+			f.onTrigger(url)
 		}
 		return nil
 	}
@@ -100,9 +101,9 @@ func (f *fakeChrome) tmpFiles() []string {
 }
 
 const (
-	urlA = "https://photos.example.test/pw/AAAAAAAAAAAAAAAAAAAAAAAA=s0-d-I?authuser=0"
-	urlB = "https://photos.example.test/pw/BBBBBBBBBBBBBBBBBBBBBBBB=s0-d-I?authuser=0"
-	urlC = "https://photos.example.test/pw/CCCCCCCCCCCCCCCCCCCCCCCC=s0-d-I?authuser=0"
+	urlA = "https://lh3.googleusercontent.com/pw/AAAAAAAAAAAAAAAAAAAAAAAA=s0-d-I?authuser=0"
+	urlB = "https://lh3.googleusercontent.com/pw/BBBBBBBBBBBBBBBBBBBBBBBB=s0-d-I?authuser=0"
+	urlC = "https://lh3.googleusercontent.com/pw/CCCCCCCCCCCCCCCCCCCCCCCC=s0-d-I?authuser=0"
 )
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -130,7 +131,7 @@ type fetchOut struct {
 func fetchAsync(f *fakeChrome, ctx context.Context, url string) <-chan fetchOut {
 	ch := make(chan fetchOut, 1)
 	go func() {
-		r, err := f.m.Fetch(ctx, url)
+		r, err := f.m.Fetch(ctx, Request{URL: url})
 		ch <- fetchOut{r, err}
 	}()
 	return ch
@@ -202,7 +203,7 @@ func TestUnmatchedDownloadIsCancelledAndNeverAttributed(t *testing.T) {
 	// A stale download of another item shows up first; it must not be taken
 	// as ours even though it is the only one in flight.
 	f.write("stale", "stale")
-	f.begin("stale", "https://photos.example.test/pw/ZZZZZZZZZZZZZZZZZZZZZZZZ=s0-d-I", "other.jpg")
+	f.begin("stale", "https://lh3.googleusercontent.com/pw/ZZZZZZZZZZZZZZZZZZZZZZZZ=s0-d-I", "other.jpg")
 	waitFor(t, "stale cancel", func() bool { return f.wasCancelled("stale") })
 	f.progress("stale", browser.DownloadProgressStateCompleted, 5, 5)
 
@@ -213,10 +214,10 @@ func TestUnmatchedDownloadIsCancelledAndNeverAttributed(t *testing.T) {
 	waitFor(t, "tmp clean", func() bool { return len(f.tmpFiles()) == 0 })
 }
 
-func TestRedirectedURLMatchesByToken(t *testing.T) {
+func TestRedirectTargetOfPwuMatches(t *testing.T) {
 	f := newFake(t, Config{})
-	req := "https://lh3.example.test/pwu/TOKENTOKENTOKENTOKENTOKEN"
-	got := "https://lh3.example.test/rd-pwu/TOKENTOKENTOKENTOKENTOKEN=s0-d-U-I?authuser=0"
+	req := "https://lh3.google.com/pwu/TOKENTOKENTOKENTOKENTOKEN"
+	got := "https://lh3.googleusercontent.com/rd-pwu/OTHERTOKENOTHERTOKEN=s0-d-U-I?authuser=0"
 	ch := fetchAsync(f, context.Background(), req)
 	waitFor(t, "trigger", func() bool { return f.triggeredCount() == 1 })
 	f.begin("g1", got, "orig.jpg")
@@ -226,21 +227,196 @@ func TestRedirectedURLMatchesByToken(t *testing.T) {
 	}
 }
 
-func TestMatchURL(t *testing.T) {
-	cases := []struct {
-		req, got string
-		want     bool
-	}{
-		{urlA, urlA, true},
-		{"https://v.example.test/ADGPM2verylongvideotokenvalue", "https://v.example.test/ADGPM2verylongvideotokenvalue?authuser=0", true},
-		{urlA, urlB, false},
-		{"https://a.example.test/pw/short=s0", "https://b.example.test/x/short=s0", false}, // token too short to be unique
-		{"https://a.example.test/pw/AAAAAAAAAAAAAAAAAAAAAAAA", "https://a.example.test/pw/AAAAAAAAAAAAAAAAAAAAAAAB", false},
+func TestMatchesExactAndPwuPattern(t *testing.T) {
+	parse := func(s string) *url.URL { u, _ := url.Parse(s); return u }
+	plain := &download{req: Request{URL: urlA}}
+	if !plain.matches(parse(urlA)) || !plain.matches(parse("https://lh3.googleusercontent.com/pw/AAAAAAAAAAAAAAAAAAAAAAAA=s0-d-I")) {
+		t.Error("same resource (query ignored) must match")
 	}
-	for i, c := range cases {
-		if got := matchURL(c.req, c.got); got != c.want {
-			t.Errorf("case %d: matchURL = %v, want %v", i, got, c.want)
+	if plain.matches(parse(urlB)) {
+		t.Error("another resource matched")
+	}
+	if plain.matches(parse("https://lh3.googleusercontent.com/rd-pwu/XXXXXXXXXXXXXXXX=s0-d-U-I")) {
+		t.Error("a plain request must not match an rd-pwu event")
+	}
+	pwu := &download{req: Request{URL: "https://lh3.google.com/pwu/TOKENTOKENTOKENTOKENTOKEN"}, pwu: true}
+	if !pwu.matches(parse("https://lh3.googleusercontent.com/rd-pwu/OTHERTOKEN=s0-d-U-I?authuser=0")) {
+		t.Error("pwu request must match the rd-pwu redirect target")
+	}
+	if pwu.matches(parse("https://lh3.googleusercontent.com/pw/OTHERTOKEN=s0-d-I")) {
+		t.Error("pwu request matched a non rd-pwu path")
+	}
+}
+
+func TestValidateDownloadURL(t *testing.T) {
+	ok := []string{
+		urlA,
+		"https://lh3.google.com/pwu/TOKEN",
+		"https://video-downloads.googleusercontent.com/ADGPM2xyz?authuser=0",
+		"https://LH3.GoogleUserContent.com/rd-pwu/x",
+	}
+	for _, u := range ok {
+		if err := ValidateDownloadURL(u); err != nil {
+			t.Errorf("%s: %v", u, err)
 		}
+	}
+	bad := []string{
+		"javascript:alert(1)", "data:text/html,x", "blob:https://photos.google.com/x",
+		"http://lh3.googleusercontent.com/pw/x",
+		"https://evil.test/pw/x",
+		"https://x.googleusercontent.com.evil.test/pw/x",
+		"https://googleusercontent.com/pw/x",
+		"https://user:pw@lh3.googleusercontent.com/pw/x",
+		"https://lh3.googleusercontent.com:8443/pw/x",
+		"https://photos.google.com/photo/x",
+		"https://lh3.googleusercontent.com./pw/x",
+		"//lh3.googleusercontent.com/pw/x",
+		"",
+	}
+	for _, u := range bad {
+		if err := ValidateDownloadURL(u); !errors.Is(err, ErrBadURL) {
+			t.Errorf("%q accepted (%v)", u, err)
+		}
+	}
+	f := newFake(t, Config{})
+	if _, err := f.m.Fetch(context.Background(), Request{URL: "javascript:alert(1)"}); !errors.Is(err, ErrBadURL) {
+		t.Errorf("Fetch: %v", err)
+	}
+	if f.triggeredCount() != 0 {
+		t.Error("trigger called for a bad URL")
+	}
+}
+
+func TestOffListHostDownloadCancelledEvenWithMatchingPath(t *testing.T) {
+	f := newFake(t, Config{StartTimeout: 100 * time.Millisecond})
+	ch := fetchAsync(f, context.Background(), urlA)
+	waitFor(t, "trigger", func() bool { return f.triggeredCount() == 1 })
+	f.write("g1", "x")
+	f.begin("g1", "https://evil.test/pw/AAAAAAAAAAAAAAAAAAAAAAAA=s0-d-I", "a.jpg")
+	waitFor(t, "cancel", func() bool { return f.wasCancelled("g1") })
+	if out := <-ch; !errors.Is(out.err, ErrStartTimeout) {
+		t.Fatalf("want start timeout, got %v", out.err)
+	}
+}
+
+func TestPwuOriginalAttributedByRedirectPatternOneAtATime(t *testing.T) {
+	f := newFake(t, Config{Slots: 4})
+	p1 := "https://lh3.google.com/pwu/TOKENONETOKENONETOKENONE"
+	p2 := "https://lh3.google.com/pwu/TOKENTWOTOKENTWOTOKENTWO"
+	ch1 := fetchAsync(f, context.Background(), p1)
+	waitFor(t, "first trigger", func() bool { return f.triggeredCount() == 1 })
+	ch2 := fetchAsync(f, context.Background(), p2)
+	time.Sleep(50 * time.Millisecond)
+	if f.triggeredCount() != 1 {
+		t.Fatal("a second pwu request was triggered while the first one is in flight")
+	}
+	f.begin("g1", "https://lh3.googleusercontent.com/rd-pwu/UNRELATEDONE=s0-d-U-I?authuser=0", "orig.jpg")
+	f.complete("g1", "one")
+	if out := <-ch1; out.err != nil || out.res.GUID != "g1" {
+		t.Fatalf("%+v", out)
+	}
+	waitFor(t, "second trigger", func() bool { return f.triggeredCount() == 2 })
+	f.begin("g2", "https://lh3.googleusercontent.com/rd-pwu/UNRELATEDTWO=s0-d-U-I?authuser=0", "orig2.jpg")
+	f.complete("g2", "two")
+	if out := <-ch2; out.err != nil || out.res.GUID != "g2" {
+		t.Fatalf("%+v", out)
+	}
+}
+
+func TestNameMismatchFailsAndCancels(t *testing.T) {
+	f := newFake(t, Config{BackoffBase: time.Millisecond, BackoffMax: time.Millisecond})
+	seq := 0
+	run := func(req Request, announced string) fetchOut {
+		seq++
+		f.mu.Lock()
+		f.triggered = nil
+		f.mu.Unlock()
+		ch := make(chan fetchOut, 1)
+		go func() { r, err := f.m.Fetch(context.Background(), req); ch <- fetchOut{r, err} }()
+		waitFor(t, "trigger", func() bool { return f.triggeredCount() == 1 })
+		guid := "g" + strconv.Itoa(seq) + "-" + announced
+		f.write(guid, "x")
+		f.begin(guid, req.URL, announced)
+		f.progress(guid, browser.DownloadProgressStateCompleted, 1, 1)
+		return <-ch
+	}
+	out := run(Request{URL: urlA, ExpectName: "IMG_0001.jpg"}, "IMG_0002.jpg")
+	if !errors.Is(out.err, ErrNameMismatch) {
+		t.Fatalf("want ErrNameMismatch, got %v", out.err)
+	}
+	if !f.wasCancelled("g1-IMG_0002.jpg") || len(f.tmpFiles()) != 0 {
+		t.Errorf("cancelled=%v tmp=%v", f.wasCancelled("g1-IMG_0002.jpg"), f.tmpFiles())
+	}
+	// Chrome's '_' substitution, NFC and an ignored extension are accepted.
+	for _, c := range []struct {
+		req  Request
+		got  string
+		want bool
+	}{
+		{Request{URL: urlB, ExpectName: "a:b.jpg"}, "a_b.jpg", true},
+		{Request{URL: urlB, ExpectName: "e\u0301.jpg"}, "\u00e9.jpg", true},
+		{Request{URL: urlB, ExpectName: "IMG_1.heic", AnyExt: true}, "IMG_1.jpg", true},
+		{Request{URL: urlB, ExpectName: "IMG_1.heic"}, "IMG_1.jpg", false},
+		{Request{URL: urlB, ExpectName: "IMG_1.jpg"}, "download", false},
+		{Request{URL: urlB, ExpectName: "IMG_1.jpg"}, "", false},
+	} {
+		out := run(c.req, c.got)
+		if (out.err == nil) != c.want {
+			t.Errorf("expect %q got %q: err=%v", c.req.ExpectName, c.got, out.err)
+		}
+	}
+}
+
+func TestTriggerFailureWhileRunAliveIsNotARunError(t *testing.T) {
+	f := newFake(t, Config{})
+	f.m.cfg.Trigger = func(ctx context.Context, url string) error { return context.DeadlineExceeded }
+	_, err := f.m.Fetch(context.Background(), Request{URL: urlA})
+	if !errors.Is(err, ErrStartTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestTrickleIsCancelled(t *testing.T) {
+	f := newFake(t, Config{StallTimeout: 60 * time.Millisecond, MinBytesPerWindow: 1000})
+	ch := fetchAsync(f, context.Background(), urlA)
+	waitFor(t, "trigger", func() bool { return f.triggeredCount() == 1 })
+	f.write("g1", "x")
+	f.begin("g1", urlA, "a.jpg")
+	for i := 1; ; i++ { // a byte every 20 ms: never stalled, always too slow
+		select {
+		case out := <-ch:
+			if !errors.Is(out.err, ErrStalled) {
+				t.Fatalf("want ErrStalled, got %v", out.err)
+			}
+			if !f.wasCancelled("g1") {
+				t.Error("not cancelled")
+			}
+			return
+		default:
+		}
+		f.progress("g1", browser.DownloadProgressStateInProgress, i, 100000)
+		time.Sleep(20 * time.Millisecond)
+		if i > 100 {
+			t.Fatal("trickle never cancelled")
+		}
+	}
+}
+
+func TestPruneBoundsBookkeeping(t *testing.T) {
+	f := newFake(t, Config{})
+	old := time.Now().Add(-time.Hour)
+	f.m.mu.Lock()
+	f.m.dead["old"] = old
+	f.m.early["old"] = earlyEvent{state: stateCompleted, at: old}
+	for i := 0; i < mapCap+10; i++ {
+		f.m.dead[strconv.Itoa(i)] = time.Now()
+	}
+	f.m.mu.Unlock()
+	f.m.prune()
+	f.m.mu.Lock()
+	defer f.m.mu.Unlock()
+	if len(f.m.dead) > mapCap || len(f.m.early) != 0 {
+		t.Errorf("dead=%d early=%d", len(f.m.dead), len(f.m.early))
 	}
 }
 
@@ -287,7 +463,7 @@ func TestStallCancels(t *testing.T) {
 }
 
 func TestProgressKeepsDownloadAlive(t *testing.T) {
-	f := newFake(t, Config{StallTimeout: 100 * time.Millisecond})
+	f := newFake(t, Config{StallTimeout: 100 * time.Millisecond, MinBytesPerWindow: 1})
 	ch := fetchAsync(f, context.Background(), urlA)
 	waitFor(t, "trigger", func() bool { return f.triggeredCount() == 1 })
 	f.begin("g1", urlA, "a.jpg")
@@ -346,7 +522,7 @@ func TestSameURLInFlightRefused(t *testing.T) {
 	f := newFake(t, Config{})
 	ch := fetchAsync(f, context.Background(), urlA)
 	waitFor(t, "trigger", func() bool { return f.triggeredCount() == 1 })
-	if _, err := f.m.Fetch(context.Background(), urlA); !errors.Is(err, ErrInFlight) {
+	if _, err := f.m.Fetch(context.Background(), Request{URL: urlA}); !errors.Is(err, ErrInFlight) {
 		t.Fatalf("want ErrInFlight, got %v", err)
 	}
 	f.begin("g1", urlA, "a.jpg")
@@ -358,20 +534,17 @@ func TestSameURLInFlightRefused(t *testing.T) {
 
 func TestSlotsBoundConcurrency(t *testing.T) {
 	f := newFake(t, Config{Slots: 2})
-	f.onTrigger = func(slot int, url string) {
-		if slot < 0 || slot > 1 {
-			t.Errorf("slot %d out of range", slot)
-		}
+	f.onTrigger = func(url string) {
 		time.Sleep(20 * time.Millisecond)
 		go func() {
-			g := "g-" + url[len("https://photos.example.test/pw/"):][:1]
+			g := "g-" + url[len("https://lh3.googleusercontent.com/pw/"):][:1]
 			f.begin(g, url, "x.jpg")
 			f.complete(g, "x")
 		}()
 	}
 	var urls []string
 	for i := range 6 {
-		urls = append(urls, "https://photos.example.test/pw/"+strconv.Itoa(i)+"XXXXXXXXXXXXXXXXXXXXXXXXXX=s0-d-I")
+		urls = append(urls, "https://lh3.googleusercontent.com/pw/"+strconv.Itoa(i)+"XXXXXXXXXXXXXXXXXXXXXXXXXX=s0-d-I")
 	}
 	var chs []<-chan fetchOut
 	for _, u := range urls {
@@ -393,11 +566,11 @@ func TestBackoffAfterConsecutiveFailures(t *testing.T) {
 		BackoffAfter: 1,
 		BackoffBase:  120 * time.Millisecond,
 	})
-	if _, err := f.m.Fetch(context.Background(), urlA); !errors.Is(err, ErrStartTimeout) {
+	if _, err := f.m.Fetch(context.Background(), Request{URL: urlA}); !errors.Is(err, ErrStartTimeout) {
 		t.Fatalf("want start timeout, got %v", err)
 	}
 	start := time.Now()
-	if _, err := f.m.Fetch(context.Background(), urlB); !errors.Is(err, ErrStartTimeout) {
+	if _, err := f.m.Fetch(context.Background(), Request{URL: urlB}); !errors.Is(err, ErrStartTimeout) {
 		t.Fatalf("want start timeout, got %v", err)
 	}
 	if d := time.Since(start); d < 120*time.Millisecond {
@@ -420,7 +593,7 @@ func TestCloseCancelsActiveDownloads(t *testing.T) {
 	if !f.wasCancelled("g1") || len(f.tmpFiles()) != 0 {
 		t.Errorf("cancelled=%v tmp=%v", f.wasCancelled("g1"), f.tmpFiles())
 	}
-	if _, err := f.m.Fetch(context.Background(), urlB); !errors.Is(err, ErrClosed) {
+	if _, err := f.m.Fetch(context.Background(), Request{URL: urlB}); !errors.Is(err, ErrClosed) {
 		t.Errorf("fetch after close: %v", err)
 	}
 }

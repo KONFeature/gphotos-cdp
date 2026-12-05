@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/chromedp/chromedp"
@@ -52,85 +53,112 @@ func apiWorkers(explicit bool, flagValue int64) int {
 	return w
 }
 
-// runAPIEngine runs -list, -albums or a sync with the api engine. ctx is the
-// session window; startupCtx bounds the setup.
-func (s *Session) runAPIEngine(ctx, startupCtx context.Context, workers int) error {
+// sessionCheck reports gperr.ErrSignedOut when the main page of ctx is on a
+// sign-in page.
+func sessionCheck(ctx context.Context) error {
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	var location string
-	if err := chromedp.Run(startupCtx, chromedp.Location(&location)); err != nil {
-		return fmt.Errorf("%w: read location: %v", errAPIUnavailable, err)
+	if err := chromedp.Run(cctx, chromedp.Location(&location)); err != nil {
+		return nil // an unreadable page is not evidence of a signed-out session
 	}
-	if err := gperr.ClassifyLocation(location); err != nil {
-		return err
+	return gperr.ClassifyLocation(location)
+}
+
+// runAPIEngine runs -list, -albums or a sync with the api engine. ctx is the
+// session window; startupCtx bounds the setup. Failures before anything ran
+// wrap errAPIUnavailable.
+func (s *Session) runAPIEngine(ctx, startupCtx context.Context, workers int) (engine.Summary, error) {
+	var sum engine.Summary
+	if err := sessionCheck(startupCtx); err != nil {
+		return sum, err
 	}
 	if webSourceFactory == nil {
-		return fmt.Errorf("%w: no web source is built into this binary", errAPIUnavailable)
+		return sum, fmt.Errorf("%w: no web source is built into this binary", errAPIUnavailable)
 	}
 	src, err := webSourceFactory(startupCtx)
 	if err != nil {
 		if errors.Is(err, gperr.ErrSignedOut) || errors.Is(err, gperr.ErrBlocked) {
-			return err
+			return sum, err
 		}
-		return fmt.Errorf("%w: %w", errAPIUnavailable, err)
+		return sum, fmt.Errorf("%w: %w", errAPIUnavailable, err)
 	}
 
 	if *albumsFlag {
 		_, err := engine.ListAlbums(ctx, src, os.Stdout)
-		return err
+		return sum, err
 	}
 	if *listFlag {
 		_, err := engine.ListItems(ctx, engine.ListConfig{
 			Source: src, Album: *albumIdFlag, From: fromDate, To: toDate, Limit: *nItemsFlag, Out: os.Stdout,
+			Resolve: *resolveFlag, Logger: log.Logger,
 		})
-		return err
+		return sum, err
 	}
 
 	mgr, err := dlmgr.NewChrome(ctx, dlmgr.Config{
 		Dir:          s.downloadDirTmp,
 		Slots:        workers,
-		StartTimeout: 60 * time.Second,
+		StartTimeout: 90 * time.Second,
 		StallTimeout: 90 * time.Second,
 		Logger:       log.Logger,
-	}, dlmgr.TriggerMode(*dlTriggerFlag))
+	})
 	if err != nil {
-		return fmt.Errorf("%w: %w", errAPIUnavailable, err)
+		return sum, fmt.Errorf("%w: %w", errAPIUnavailable, err)
 	}
 	defer mgr.Close()
 
-	_, err = engine.Run(ctx, engine.Config{
-		DownloadDir: s.downloadDir,
-		Source:      src,
-		Downloader:  mgr,
-		Album:       *albumIdFlag,
-		From:        fromDate,
-		To:          toDate,
-		Limit:       *nItemsFlag,
-		Workers:     workers,
-		MaxFailures: *maxFailuresFlag,
-		Sidecars:    *sidecarsFlag,
-		Removed:     *removedFlag,
-		Logger:      log.Logger,
+	return engine.Run(ctx, engine.Config{
+		DownloadDir:  s.downloadDir,
+		Source:       src,
+		Downloader:   mgr,
+		Album:        *albumIdFlag,
+		From:         fromDate,
+		To:           toDate,
+		Limit:        *nItemsFlag,
+		Workers:      workers,
+		MaxFailures:  *maxFailuresFlag,
+		Sidecars:     *sidecarsFlag,
+		Removed:      *removedFlag,
+		CheckSession: sessionCheck,
+		Logger:       log.Logger,
 	})
-	return err
 }
 
 // handleAPIResult decides what a failed api run means. It returns true when
 // the caller should continue with the DOM engine; otherwise it exits the
-// process on error.
-func (s *Session) handleAPIResult(ctx context.Context, mode string, err error) (fallback bool) {
+// process on error. The DOM engine takes over only when the api engine could
+// not start, or hit schema drift before it listed or downloaded anything: after
+// that, a 40k-item crawl would not be the right answer to one odd response.
+func (s *Session) handleAPIResult(ctx context.Context, mode string, sum engine.Summary, err error) (fallback bool) {
 	if err == nil {
 		return false
 	}
-	canFallBack := mode == engineAuto && !*listFlag && !*albumsFlag &&
-		(errors.Is(err, errAPIUnavailable) || errors.Is(err, gperr.ErrSchemaDrift))
-	if canFallBack {
-		log.Warn().Err(err).Msg("api engine cannot be used, falling back to the DOM engine for this run")
+	if shouldFallBack(mode, *listFlag || *albumsFlag, sum, err) {
+		log.Error().Err(err).Msg("API ENGINE UNUSABLE, falling back to the slow DOM engine for this run")
 		return true
 	}
 	captureScreenshot(ctx, filepath.Join(s.downloadDir, "error"))
 	if errors.Is(err, gperr.ErrSignedOut) {
 		// The wrapper greps for "login failed".
-		log.Fatal().Msgf("%s (%v)", gperr.ErrSignedOut.Error(), err)
+		log.Fatal().Msg(signedOutMessage(err))
 	}
 	log.Fatal().Msgf("failure during api sync: %v", err)
 	return false
+}
+
+func shouldFallBack(mode string, listing bool, sum engine.Summary, err error) bool {
+	nothingDone := !sum.ListingDone && sum.Downloaded == 0
+	return mode == engineAuto && !listing &&
+		(errors.Is(err, errAPIUnavailable) || (errors.Is(err, gperr.ErrSchemaDrift) && nothingDone))
+}
+
+// signedOutMessage starts with "login failed" and names the detection detail once.
+func signedOutMessage(err error) string {
+	detail := strings.TrimSpace(strings.Replace(err.Error(), gperr.ErrSignedOut.Error(), "", 1))
+	detail = strings.Trim(detail, ": ")
+	if detail == "" {
+		return gperr.ErrSignedOut.Error()
+	}
+	return gperr.ErrSignedOut.Error() + " [" + detail + "]"
 }

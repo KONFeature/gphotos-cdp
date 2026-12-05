@@ -14,8 +14,9 @@ import (
 const zoneSlack = 14 * time.Hour
 
 const (
-	maxPages       = 200000
+	maxPages       = 20000
 	maxEmptyPages  = 3
+	maxStalePages  = 3
 	minKeyLen      = 8
 	maxKeyLen      = 256
 	allowedKeyExpr = `^[A-Za-z0-9_-]+$`
@@ -33,7 +34,7 @@ func validKey(k string) bool {
 type pager struct {
 	src      Source
 	album    string
-	from, to time.Time // exact bounds on the wall-clock capture time; zero = open
+	from, to time.Time // exact bounds on the wall-clock capture time, both inclusive (like stock); zero = open
 	seen     map[string]struct{}
 }
 
@@ -46,7 +47,7 @@ func (p *pager) inRange(it Item) bool {
 	if !p.from.IsZero() && w.Before(p.from) {
 		return false
 	}
-	if !p.to.IsZero() && !w.Before(p.to) {
+	if !p.to.IsZero() && w.After(p.to) {
 		return false
 	}
 	return true
@@ -64,7 +65,8 @@ func (p *pager) each(ctx context.Context, fn func(items []Item) (stop bool, err 
 		wTo = p.to.Add(zoneSlack)
 	}
 	cursor := ""
-	empty := 0
+	empty, stale := 0, 0
+	cursors := map[string]struct{}{}
 	for page := 0; ; page++ {
 		if page >= maxPages {
 			return false, fmt.Errorf("%w: listing did not end after %d pages", gperr.ErrSchemaDrift, maxPages)
@@ -83,6 +85,7 @@ func (p *pager) each(ctx context.Context, fn func(items []Item) (stop bool, err 
 			return false, fmt.Errorf("list page %d: %w", page, err)
 		}
 		var fresh []Item
+		newKeys := 0
 		for _, it := range items {
 			if !validKey(it.Key) {
 				return false, fmt.Errorf("%w: item key %q is not an expected media key", gperr.ErrSchemaDrift, it.Key)
@@ -91,6 +94,7 @@ func (p *pager) each(ctx context.Context, fn func(items []Item) (stop bool, err 
 				continue
 			}
 			p.seen[it.Key] = struct{}{}
+			newKeys++
 			if p.inRange(it) {
 				fresh = append(fresh, it)
 			}
@@ -102,6 +106,15 @@ func (p *pager) each(ctx context.Context, fn func(items []Item) (stop bool, err 
 			}
 		} else {
 			empty = 0
+		}
+		// A cursor cycle returns pages made of keys already seen.
+		if len(items) > 0 && newKeys == 0 {
+			stale++
+			if stale >= maxStalePages {
+				return false, fmt.Errorf("%w: %d pages in a row without a new item (cursor cycle?)", gperr.ErrSchemaDrift, stale)
+			}
+		} else {
+			stale = 0
 		}
 		if len(fresh) > 0 {
 			stop, err := fn(fresh)
@@ -115,9 +128,10 @@ func (p *pager) each(ctx context.Context, fn func(items []Item) (stop bool, err 
 		if next == "" {
 			return true, nil
 		}
-		if next == cursor {
+		if _, again := cursors[next]; again || next == cursor {
 			return false, fmt.Errorf("%w: listing cursor did not advance", gperr.ErrSchemaDrift)
 		}
+		cursors[next] = struct{}{}
 		// Library pages are newest first: once a page reaches below the lower
 		// bound, nothing further can be in range.
 		if p.album == "" && !wFrom.IsZero() && len(items) > 0 && items[len(items)-1].CaptureMs < wFrom.UnixMilli() {

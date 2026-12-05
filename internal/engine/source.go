@@ -14,7 +14,10 @@ import (
 // AlbumItems; FileName, Size, Edited, Caption, Camera (and richer location
 // data) come from Source.Details.
 type Item struct {
-	Key string // the AF1Qip... id of /photo/<id>; used as the directory name
+	Key string // the AF1Qip... id of /photo/<id>; used as the directory name (album listings: album-scoped, see DedupKey)
+	// DedupKey is stable across library and album listings: it is how an album
+	// item is joined to its library item.
+	DedupKey string
 
 	CaptureMs   int64 // capture instant, UTC, ms since epoch
 	TZOffsetMs  int64 // offset of the photo's own zone from UTC, ms (valid if HasTZOffset)
@@ -72,9 +75,13 @@ func (it *Item) apply(d Details) {
 
 // Target is one file to download for an item.
 type Target struct {
-	URL        string
-	FileName   string // name to use when Chrome announces none
-	IsOriginal bool   // the original of an edited item: saved as <name>_original.<ext>
+	URL string
+	// FileName is the name Chrome must announce for the download (the original's
+	// file name from the details, without any _original suffix; the engine adds
+	// that itself). Required: a download announcing another name fails the item.
+	FileName   string
+	IsOriginal bool // the original of an edited item: saved as <name>_original.<ext>
+	IsEdited   bool // the edited version of an edited item (its extension may differ)
 	IsVideo    bool
 }
 
@@ -87,30 +94,35 @@ type Album struct {
 }
 
 // Source reads the library. The gpweb package implements it on top of the web
-// app's read-only RPCs; implementations return errors wrapping
-// gperr.ErrSchemaDrift, gperr.ErrSignedOut or gperr.ErrBlocked when they apply.
+// app's read-only RPCs. Errors wrapping gperr.ErrSchemaDrift, gperr.ErrSignedOut
+// or gperr.ErrBlocked end the run (drift only for global problems: a canary, the
+// shape of a listing); any other error is an item error, so return plain errors
+// for the shape problems of single items. The Source paces its own requests.
 type Source interface {
 	// ListPage returns one page of the library, newest capture first, and the
 	// cursor of the next page ("" at the end). cursor is "" for the first
 	// page. from and to (zero = unbounded) are advisory capture-time bounds,
 	// already widened by 14 h to cover every time zone; the engine filters
-	// exactly. The listing includes archived items.
+	// exactly. The listing includes archived items and fills DedupKey.
 	ListPage(ctx context.Context, cursor string, from, to time.Time) (items []Item, next string, err error)
-	// Details returns file name, size, edited flag... for the given keys. A
-	// key missing from the result is treated as an item failure.
+	// Details returns file name, size, camera, caption... for up to ~20 keys at
+	// once. A key missing from the result is treated as an item failure.
 	Details(ctx context.Context, keys []string) (map[string]Details, error)
-	// DownloadTargets returns what to fetch for an item (with Details merged):
-	// one target, or two for an edited photo (the edit, then the original).
-	DownloadTargets(ctx context.Context, item Item) ([]Target, error)
-	// Albums lists the albums.
+	// DownloadTargets returns, for each item (details merged, ~20 at a time),
+	// what to fetch: one target, or two for an edited photo (the edit, then
+	// the original). Video URLs are short-lived: the engine asks again for
+	// items whose targets got old before their turn.
+	DownloadTargets(ctx context.Context, items []Item) (map[string][]Target, error)
+	// Albums lists all the albums.
 	Albums(ctx context.Context) ([]Album, error)
-	// AlbumItems pages through an album's items; next == "" ends the listing.
+	// AlbumItems pages through an album's items (keys are album-scoped; fill
+	// DedupKey); next == "" ends the listing.
 	AlbumItems(ctx context.Context, albumKey, cursor string) (items []Item, next string, err error)
 }
 
 // Downloader fetches URLs through Chrome; *dlmgr.Manager implements it.
 type Downloader interface {
-	Fetch(ctx context.Context, url string) (dlmgr.Result, error)
+	Fetch(ctx context.Context, req dlmgr.Request) (dlmgr.Result, error)
 	Discard(dlmgr.Result)
 }
 

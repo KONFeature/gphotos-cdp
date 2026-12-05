@@ -77,8 +77,9 @@ func Write(dldir string, m Meta) error {
 	}
 	tmp := f.Name()
 	_, werr := f.Write(data)
+	serr := f.Sync() // a power loss must not leave an empty file after the rename
 	cerr := f.Close()
-	if err := errors.Join(werr, cerr); err != nil {
+	if err := errors.Join(werr, serr, cerr); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}

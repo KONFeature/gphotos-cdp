@@ -7,14 +7,15 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
 const (
-	tmpDirName    = "tmp"
-	failedName    = ".failed"
-	removedName   = ".removed"
-	maxErrTextLen = 500
+	tmpDirName     = "tmp"
+	failedName     = ".failed"
+	removedName    = ".removed"
+	tmpStagePrefix = "stage-"
 )
 
 // scanLocal returns the item ids present as directories in dldir (the tmp
@@ -72,7 +73,10 @@ type failureLog struct {
 	dldir string
 	prev  map[string]failedEntry // from the previous run
 	cur   map[string]failedEntry // failures of this run
-	tried map[string]struct{}    // items attempted this run
+	tried map[string]struct{}    // items that got a result this run (downloaded or failed)
+
+	dirty     bool
+	lastFlush time.Time
 }
 
 func loadFailureLog(dldir string) (*failureLog, error) {
@@ -107,38 +111,54 @@ func (f *failureLog) wasFailing(id string) bool {
 	return ok
 }
 
-func (f *failureLog) attempted(id string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.tried[id] = struct{}{}
-}
-
 func (f *failureLog) record(id string, at time.Time, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	msg := strings.Map(func(r rune) rune {
-		if r == '\t' || r == '\n' || r == '\r' {
-			return ' '
-		}
-		return r
-	}, err.Error())
-	if len(msg) > maxErrTextLen {
-		msg = msg[:maxErrTextLen]
+	f.cur[id] = failedEntry{ID: id, At: at, Err: strings.Join(strings.Fields(err.Error()), " ")}
+	f.tried[id] = struct{}{}
+	f.dirty = true
+}
+
+// resolved notes that the item is downloaded (this run or before): it leaves
+// the file.
+func (f *failureLog) resolved(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.prev[id]; ok {
+		f.tried[id] = struct{}{}
+		f.dirty = true
 	}
-	f.cur[id] = failedEntry{ID: id, At: at, Err: msg}
+}
+
+// FormatFailedLine is one line of .failed. The DOM engine writes the same
+// format (a test in package main keeps them identical).
+func FormatFailedLine(id string, when time.Time, msg string) string {
+	return id + "\t" + when.UTC().Format(time.RFC3339) + "\t" + strings.Join(strings.Fields(msg), " ") + "\n"
+}
+
+// flushIfDue rewrites the file at most once a second, so a long streak of
+// failures does not rewrite it every time.
+func (f *failureLog) flushIfDue(now time.Time) error {
+	f.mu.Lock()
+	due := f.dirty && now.Sub(f.lastFlush) >= time.Second
+	f.mu.Unlock()
+	if !due {
+		return nil
+	}
+	return f.flush()
 }
 
 // flush rewrites .failed: this run's failures, plus the previous entries of
-// items not attempted this run that still have no files on disk.
+// items that got no result this run (as in the DOM engine, an entry leaves the
+// file when its item is downloaded). The file is removed when empty.
 func (f *failureLog) flush() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.dirty = false
+	f.lastFlush = time.Now()
 	entries := map[string]failedEntry{}
 	for id, e := range f.prev {
 		if _, tried := f.tried[id]; tried {
-			continue
-		}
-		if has, _ := dirHasFiles(f.dldir, id); has {
 			continue
 		}
 		entries[id] = e
@@ -165,7 +185,7 @@ func (f *failureLog) flush() error {
 	})
 	var b strings.Builder
 	for _, e := range list {
-		b.WriteString(e.ID + "\t" + e.At.UTC().Format(time.RFC3339) + "\t" + e.Err + "\n")
+		b.WriteString(FormatFailedLine(e.ID, e.At, e.Err))
 	}
 	return writeFileAtomic(path, []byte(b.String()), 0o644)
 }
@@ -177,14 +197,49 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	name := tmp.Name()
 	_, werr := tmp.Write(data)
+	serr := tmp.Sync() // a power loss must not leave an empty file after the rename
 	cerr := tmp.Close()
-	if err := errors.Join(werr, cerr, os.Chmod(name, perm)); err != nil {
+	if err := errors.Join(werr, serr, cerr, os.Chmod(name, perm)); err != nil {
 		_ = os.Remove(name)
 		return err
 	}
 	if err := os.Rename(name, path); err != nil {
 		_ = os.Remove(name)
 		return err
+	}
+	return nil
+}
+
+// sweepScratch removes what an interrupted run left behind: everything in
+// <dldir>/tmp (stage directories, stray Chrome downloads), and the temporary
+// files of atomic writes at the root and in .meta. Nothing is in flight when
+// a run starts.
+func sweepScratch(dldir string) error {
+	tmp := filepath.Join(dldir, tmpDirName)
+	entries, err := os.ReadDir(tmp)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, e := range entries {
+		if err := os.RemoveAll(filepath.Join(tmp, e.Name())); err != nil {
+			return err
+		}
+	}
+	for _, dir := range []string{dldir, filepath.Join(dldir, ".meta")} {
+		es, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, e := range es {
+			if !e.IsDir() && strings.HasPrefix(e.Name(), ".") && strings.HasSuffix(e.Name(), ".tmp") {
+				if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return nil
 }

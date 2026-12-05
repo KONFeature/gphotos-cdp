@@ -54,8 +54,6 @@ import (
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/kb"
 
-	"github.com/spraot/gphotos-cdp/internal/dlmgr"
-
 	"slices"
 
 	"github.com/rs/zerolog"
@@ -86,7 +84,7 @@ var (
 	sidecarsFlag    = flag.Bool("sidecars", true, "api engine: write <dldir>/.meta/<id>.json metadata files")
 	listFlag        = flag.Bool("list", false, "api engine: print the items (-from/-to/-album/-n apply) as JSON lines and exit, without downloading")
 	albumsFlag      = flag.Bool("albums", false, "api engine: print the albums as JSON lines and exit")
-	dlTriggerFlag   = flag.String("dltrigger", string(dlmgr.TriggerNavigate), "api engine: how a helper tab starts a download: navigate or anchor")
+	resolveFlag     = flag.Bool("resolve", false, "api engine, with -list -album: also list the whole library (slow) and print library_id for album items found in it")
 )
 
 const gphotosUrl = "https://photos.google.com"
@@ -158,8 +156,8 @@ func main() {
 	if *listFlag && *albumsFlag {
 		log.Fatal().Msg("only one of -list and -albums can be used")
 	}
-	if *dlTriggerFlag != string(dlmgr.TriggerNavigate) && *dlTriggerFlag != string(dlmgr.TriggerAnchor) {
-		log.Fatal().Msgf("-dltrigger must be navigate or anchor, got %q", *dlTriggerFlag)
+	if *resolveFlag && (!*listFlag || *albumIdFlag == "") {
+		log.Fatal().Msg("-resolve only applies to -list with -album")
 	}
 	if (!*devFlag && *profileFlag == "") && *headlessFlag {
 		log.Fatal().Msg("-headless only allowed in dev mode or if -profile dir is set")
@@ -196,10 +194,10 @@ func main() {
 	if *toFlag != "" {
 		var err error
 		toDate, err = time.Parse(time.DateOnly, *toFlag)
-		toDate = toDate.Add(time.Hour * 24)
 		if err != nil {
 			log.Fatal().Msgf("could not parse -to argument %s, must be YYYY-MM-DD", *toFlag)
 		}
+		toDate = toDate.Add(time.Hour * 24)
 	}
 
 	s, err := NewSession()
@@ -226,8 +224,8 @@ func main() {
 
 	if *engineFlag != engineDOM {
 		workers := apiWorkers(flagWasSet("workers"), *workersFlag)
-		err := s.runAPIEngine(ctx, startupCtx, workers)
-		if !s.handleAPIResult(ctx, *engineFlag, err) {
+		sum, err := s.runAPIEngine(ctx, startupCtx, workers)
+		if !s.handleAPIResult(ctx, *engineFlag, sum, err) {
 			log.Info().Msg("Done")
 			return
 		}

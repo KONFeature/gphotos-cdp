@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,8 +25,12 @@ import (
 
 const (
 	originalSuffix = "_original"
-	detailsChunk   = 25
+	detailsChunk   = 20
 	maxWorkers     = 8
+
+	defaultTargetsMaxAge = 2 * time.Minute
+	defaultMinFree       = 2 << 30
+	libraryCountName     = ".library_count"
 )
 
 // Config configures Run.
@@ -34,8 +39,10 @@ type Config struct {
 	Source      Source
 	Downloader  Downloader
 
-	Album    string    // album key; empty = whole library
-	From, To time.Time // wall-clock capture time bounds, From inclusive, To exclusive; zero = open
+	// Album is an album key: its items are joined to the library by DedupKey
+	// (album keys are album-scoped), which lists the whole library first.
+	Album    string
+	From, To time.Time // wall-clock capture time bounds, both inclusive; zero = open
 	Limit    int       // stop after this many new items; negative = no limit
 	Workers  int       // concurrent items (1..8, default 4)
 
@@ -43,19 +50,35 @@ type Config struct {
 	Sidecars    bool
 	Removed     bool // write .removed after a complete library listing
 
+	// TargetsMaxAge: download targets older than this are asked for again
+	// before use (video URLs are short-lived). Default 2 minutes.
+	TargetsMaxAge time.Duration
+	// CheckSession, if set, reports whether the session is still signed in
+	// (gperr.ErrSignedOut otherwise). It is consulted when downloads fail to
+	// start and before a run ends on consecutive failures.
+	CheckSession func(ctx context.Context) error
+	// FreeBytes reports the free space of the filesystem of a directory (default:
+	// statfs). A download interrupted by Chrome while less than MinFreeBytes
+	// (default 2 GiB) is free is treated as a full disk.
+	FreeBytes    func(dir string) (uint64, error)
+	MinFreeBytes uint64
+	Now          func() time.Time
+
 	ProgressEvery time.Duration // default 10s
 	Logger        zerolog.Logger
 }
 
 // Summary is the outcome of a run.
 type Summary struct {
-	Listed     int // items in range
-	New        int // of which not on disk yet (capped by Limit)
-	Downloaded int
-	Skipped    int // already on disk
-	Failed     int
-	Bytes      int64
-	Wall       time.Duration
+	Listed      int // items in range
+	New         int // of which not on disk yet (capped by Limit)
+	Downloaded  int
+	Skipped     int // already on disk
+	Failed      int
+	Unresolved  int // album items without a library counterpart
+	Bytes       int64
+	Wall        time.Duration
+	ListingDone bool // the listing finished without error (downloads may still have failed)
 }
 
 // Run lists, diffs and downloads. Item errors are recorded in .failed and
@@ -71,6 +94,18 @@ func Run(ctx context.Context, cfg Config) (sum Summary, err error) {
 	cfg.Workers = min(cfg.Workers, maxWorkers)
 	if cfg.ProgressEvery <= 0 {
 		cfg.ProgressEvery = 10 * time.Second
+	}
+	if cfg.TargetsMaxAge <= 0 {
+		cfg.TargetsMaxAge = defaultTargetsMaxAge
+	}
+	if cfg.FreeBytes == nil {
+		cfg.FreeBytes = freeBytes
+	}
+	if cfg.MinFreeBytes == 0 {
+		cfg.MinFreeBytes = defaultMinFree
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
 	}
 	e := &engine{cfg: cfg, log: cfg.Logger, start: time.Now()}
 	defer func() {
@@ -93,7 +128,9 @@ type engine struct {
 
 	listed, newItems, skipped atomic.Int64
 	downloaded, failed        atomic.Int64
+	unresolved                atomic.Int64
 	bytes                     atomic.Int64
+	listingDone               atomic.Bool
 	dlStart                   atomic.Int64 // unix nano when the download phase began
 	toDo                      atomic.Int64 // items the download phase is going to process
 	done                      atomic.Int64 // items finished (ok or failed)
@@ -102,7 +139,8 @@ type engine struct {
 func (e *engine) summary() Summary {
 	return Summary{
 		Listed: int(e.listed.Load()), New: int(e.newItems.Load()), Downloaded: int(e.downloaded.Load()),
-		Skipped: int(e.skipped.Load()), Failed: int(e.failed.Load()), Bytes: e.bytes.Load(),
+		Skipped: int(e.skipped.Load()), Failed: int(e.failed.Load()), Unresolved: int(e.unresolved.Load()),
+		Bytes: e.bytes.Load(), ListingDone: e.listingDone.Load(),
 	}
 }
 
@@ -111,6 +149,9 @@ func (e *engine) run(ctx context.Context) (err error) {
 	e.tmpDir = filepath.Join(dl, tmpDirName)
 	if err := os.MkdirAll(e.tmpDir, 0o700); err != nil {
 		return err
+	}
+	if err := sweepScratch(dl); err != nil {
+		return fmt.Errorf("clean leftovers of an interrupted run: %w", err)
 	}
 	local, err := scanLocal(dl)
 	if err != nil {
@@ -133,6 +174,7 @@ func (e *engine) run(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	e.listingDone.Store(true)
 	planned := len(missing)
 	if e.cfg.Limit >= 0 {
 		planned = min(planned, e.cfg.Limit)
@@ -151,33 +193,49 @@ func (e *engine) run(ctx context.Context) (err error) {
 	return e.download(ctx, missing)
 }
 
+// consider applies the diff to one listed item: on disk (skipped) or missing.
+func (e *engine) consider(it Item, local map[string]struct{}, missing *[]Item) error {
+	e.listed.Add(1)
+	if _, onDisk := local[it.Key]; onDisk {
+		has, err := dirHasFiles(e.cfg.DownloadDir, it.Key)
+		if err != nil {
+			return err
+		}
+		if has {
+			e.skipped.Add(1)
+			e.fails.resolved(it.Key)
+			return nil
+		}
+	}
+	*missing = append(*missing, it)
+	return nil
+}
+
 // list pages through the source and returns the in-range items not on disk.
 // complete is true for a full, unbounded, unlimited library listing: the only
 // case where absence from the listing means something.
 func (e *engine) list(ctx context.Context, local map[string]struct{}) (missing []Item, seen map[string]struct{}, complete bool, err error) {
-	p := newPager(e.cfg.Source, e.cfg.Album, e.cfg.From, e.cfg.To)
 	limited := e.cfg.Limit >= 0
 	// A few spare candidates stand in for items that fail while -n counts successes.
 	stopAt := e.cfg.Limit
 	if limited && stopAt > 0 {
 		stopAt += max(e.cfg.MaxFailures, 5)
 	}
+	enough := func() bool { return limited && len(missing) >= stopAt }
+
+	if e.cfg.Album != "" {
+		missing, err = e.listAlbum(ctx, local, enough)
+		return missing, nil, false, err
+	}
+
+	p := newPager(e.cfg.Source, "", e.cfg.From, e.cfg.To)
 	reachedEnd, err := p.each(ctx, func(items []Item) (bool, error) {
 		for _, it := range items {
-			e.listed.Add(1)
-			if _, onDisk := local[it.Key]; onDisk {
-				has, err := dirHasFiles(e.cfg.DownloadDir, it.Key)
-				if err != nil {
-					return false, err
-				}
-				if has {
-					e.skipped.Add(1)
-					continue
-				}
+			if err := e.consider(it, local, &missing); err != nil {
+				return false, err
 			}
-			missing = append(missing, it)
 		}
-		return limited && len(missing) >= stopAt, nil
+		return enough(), nil
 	})
 	if err != nil {
 		return nil, nil, false, err
@@ -185,12 +243,72 @@ func (e *engine) list(ctx context.Context, local map[string]struct{}) (missing [
 	if limited && e.cfg.Limit == 0 {
 		missing = nil
 	}
-	unbounded := e.cfg.From.IsZero() && e.cfg.To.IsZero() && e.cfg.Album == ""
+	unbounded := e.cfg.From.IsZero() && e.cfg.To.IsZero()
 	if unbounded && e.listed.Load() == 0 && len(local) > 0 {
 		return nil, nil, false, fmt.Errorf("%w: the listing is empty but %d items are on disk", gperr.ErrSchemaDrift, len(local))
 	}
 	complete = reachedEnd && unbounded && !limited
 	return missing, p.seen, complete, nil
+}
+
+// listAlbum resolves an album's items to library items: album keys are
+// album-scoped, so the whole library is listed and joined on DedupKey.
+func (e *engine) listAlbum(ctx context.Context, local map[string]struct{}, enough func() bool) ([]Item, error) {
+	byDedup, err := libraryByDedup(ctx, e.cfg.Source, e.log)
+	if err != nil {
+		return nil, err
+	}
+	var missing []Item
+	taken := map[string]struct{}{}
+	p := newPager(e.cfg.Source, e.cfg.Album, time.Time{}, time.Time{})
+	_, err = p.each(ctx, func(items []Item) (bool, error) {
+		for _, ai := range items {
+			lib, ok := byDedup[ai.DedupKey]
+			if ai.DedupKey == "" || !ok {
+				e.unresolved.Add(1)
+				continue
+			}
+			if _, dup := taken[lib.Key]; dup {
+				continue
+			}
+			taken[lib.Key] = struct{}{}
+			if err := e.consider(lib, local, &missing); err != nil {
+				return false, err
+			}
+		}
+		return enough(), nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if n := e.unresolved.Load(); n > 0 {
+		e.log.Warn().Int64("unresolved", n).Msg("album items without a library counterpart (not downloaded)")
+	}
+	if e.cfg.Limit == 0 {
+		missing = nil
+	}
+	return missing, nil
+}
+
+// libraryByDedup lists the whole library and indexes it by DedupKey.
+func libraryByDedup(ctx context.Context, src Source, log zerolog.Logger) (map[string]Item, error) {
+	log.Info().Msg("listing the whole library to resolve album items to library ids")
+	byDedup := map[string]Item{}
+	p := newPager(src, "", time.Time{}, time.Time{})
+	if _, err := p.each(ctx, func(items []Item) (bool, error) {
+		for _, it := range items {
+			if it.DedupKey == "" {
+				return false, fmt.Errorf("%w: library item without dedup key", gperr.ErrSchemaDrift)
+			}
+			if _, dup := byDedup[it.DedupKey]; !dup {
+				byDedup[it.DedupKey] = it
+			}
+		}
+		return false, nil
+	}); err != nil {
+		return nil, err
+	}
+	return byDedup, nil
 }
 
 func (e *engine) writeRemoved(local, seen map[string]struct{}) error {
@@ -201,6 +319,31 @@ func (e *engine) writeRemoved(local, seen map[string]struct{}) error {
 		}
 	}
 	path := filepath.Join(e.cfg.DownloadDir, removedName)
+	countPath := filepath.Join(e.cfg.DownloadDir, sidecar.DirName, libraryCountName)
+
+	// A truncated listing must not turn into a long .removed: refuse a list
+	// that is large compared to the local mirror, or a listing much shorter
+	// than the last complete one.
+	if limit := max(50, len(local)/20); len(gone) > limit {
+		e.log.Error().Int("count", len(gone)).Int("local", len(local)).
+			Msg("refusing to write .removed: too many local folders are missing from the listing, which looks like a truncated listing")
+		return nil
+	}
+	listed := len(seen)
+	if prev, err := os.ReadFile(countPath); err == nil {
+		if n, perr := strconv.Atoi(strings.TrimSpace(string(prev))); perr == nil && n > 0 && listed*10 < n*9 {
+			e.log.Error().Int("listed", listed).Int("previous", n).
+				Msg("refusing to write .removed: the listing is more than 10% shorter than the last complete one")
+			return nil
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(countPath), 0o755); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(countPath, []byte(strconv.Itoa(listed)+"\n"), 0o644); err != nil {
+		return err
+	}
+
 	if len(gone) == 0 {
 		// A stale advisory list must not outlive the state it described.
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -215,8 +358,10 @@ func (e *engine) writeRemoved(local, seen map[string]struct{}) error {
 
 // job is an item ready to download, or the failure to prepare it.
 type job struct {
-	item Item
-	err  error
+	item       Item
+	targets    []Target
+	resolvedAt time.Time
+	err        error
 }
 
 // runState is the failure accounting shared by the workers.
@@ -250,6 +395,7 @@ func (e *engine) download(ctx context.Context, missing []Item) error {
 		limit = e.cfg.Limit
 	}
 	budget := newBudget(ctx, limit)
+	defer budget.stop()
 
 	jobs := make(chan job)
 	var wg sync.WaitGroup
@@ -278,25 +424,15 @@ func (e *engine) download(ctx context.Context, missing []Item) error {
 	return ctx.Err()
 }
 
-// feed resolves details chunk by chunk and hands items to the workers.
+// feed resolves details and download targets chunk by chunk (about 20 items
+// per request) and hands items to the workers. With -n the chunks never reach
+// further than the places still open.
 func (e *engine) feed(ctx context.Context, missing []Item, b *budget, jobs chan<- job) {
-	for start := 0; start < len(missing); start += detailsChunk {
-		chunk := missing[start:min(start+detailsChunk, len(missing))]
-		keys := make([]string, len(chunk))
-		for i, it := range chunk {
-			keys[i] = it.Key
-		}
-		details, derr := e.cfg.Source.Details(ctx, keys)
-		for _, it := range chunk {
-			j := job{item: it, err: derr}
-			if derr == nil {
-				d, ok := details[it.Key]
-				if !ok {
-					j.err = errors.New("source returned no details for the item")
-				} else {
-					j.item.apply(d)
-				}
-			}
+	for i := 0; i < len(missing); {
+		n := min(detailsChunk, max(1, b.want()))
+		chunk := append([]Item(nil), missing[i:min(i+n, len(missing))]...)
+		i += len(chunk)
+		for _, j := range e.resolveChunk(ctx, chunk) {
 			if !b.acquire() {
 				return
 			}
@@ -310,20 +446,69 @@ func (e *engine) feed(ctx context.Context, missing []Item, b *budget, jobs chan<
 	}
 }
 
+func (e *engine) resolveChunk(ctx context.Context, chunk []Item) []job {
+	keys := make([]string, len(chunk))
+	for i, it := range chunk {
+		keys[i] = it.Key
+	}
+	jobs := make([]job, len(chunk))
+	for i, it := range chunk {
+		jobs[i] = job{item: it}
+	}
+	failAll := func(err error) []job {
+		for i := range jobs {
+			jobs[i].err = err
+		}
+		return jobs
+	}
+
+	details, err := e.cfg.Source.Details(ctx, keys)
+	if err != nil {
+		return failAll(fmt.Errorf("details: %w", err))
+	}
+	var ready []Item
+	var readyIdx []int
+	for i := range jobs {
+		d, ok := details[jobs[i].item.Key]
+		if !ok {
+			jobs[i].err = errors.New("source returned no details for the item")
+			continue
+		}
+		jobs[i].item.apply(d)
+		ready = append(ready, jobs[i].item)
+		readyIdx = append(readyIdx, i)
+	}
+	if len(ready) == 0 {
+		return jobs
+	}
+	targets, err := e.cfg.Source.DownloadTargets(ctx, ready)
+	if err != nil {
+		for _, i := range readyIdx {
+			jobs[i].err = fmt.Errorf("download targets: %w", err)
+		}
+		return jobs
+	}
+	now := e.cfg.Now()
+	for _, i := range readyIdx {
+		jobs[i].targets = targets[jobs[i].item.Key]
+		jobs[i].resolvedAt = now
+	}
+	return jobs
+}
+
 func (e *engine) handle(ctx context.Context, j job, b *budget, st *runState, setFatal func(error)) {
 	id := j.item.Key
-	e.fails.attempted(id)
-
 	err := j.err
 	var bytes int64
 	if err == nil {
-		bytes, err = e.processItem(ctx, j.item)
+		bytes, err = e.processItem(ctx, j)
 	}
 	e.done.Add(1)
 	if err == nil {
 		e.downloaded.Add(1)
 		e.bytes.Add(bytes)
 		b.success()
+		e.fails.resolved(id)
 		st.mu.Lock()
 		st.streak = 0
 		st.mu.Unlock()
@@ -332,12 +517,12 @@ func (e *engine) handle(ctx context.Context, j job, b *budget, st *runState, set
 	b.fail()
 	if ctx.Err() != nil {
 		// The run is ending: this is an interruption, not an item failure.
-		if !errors.Is(err, context.Canceled) && isRunLevel(err) {
+		if !errors.Is(err, context.Canceled) && isRunLevel(ctx, err) {
 			setFatal(err)
 		}
 		return
 	}
-	if isRunLevel(err) {
+	if isRunLevel(ctx, err) {
 		e.log.Error().Err(err).Str("id", id).Msg("run-level error")
 		setFatal(err)
 		return
@@ -345,9 +530,16 @@ func (e *engine) handle(ctx context.Context, j job, b *budget, st *runState, set
 	e.failed.Add(1)
 	e.log.Warn().Err(err).Str("id", id).Msg("item failed, skipping")
 	e.fails.record(id, time.Now(), err)
-	if werr := e.fails.flush(); werr != nil {
+	if werr := e.fails.flushIfDue(time.Now()); werr != nil {
 		setFatal(werr)
 		return
+	}
+	// Downloads that cannot start are what a dead session looks like.
+	if e.cfg.CheckSession != nil && errors.Is(err, dlmgr.ErrStartTimeout) {
+		if serr := e.cfg.CheckSession(ctx); serr != nil {
+			setFatal(serr)
+			return
+		}
 	}
 
 	st.mu.Lock()
@@ -358,14 +550,21 @@ func (e *engine) handle(ctx context.Context, j job, b *budget, st *runState, set
 	streak := st.streak
 	st.mu.Unlock()
 	if tooMany {
+		if e.cfg.CheckSession != nil {
+			if serr := e.cfg.CheckSession(ctx); serr != nil {
+				setFatal(serr)
+				return
+			}
+		}
 		setFatal(fmt.Errorf("stopping after %d consecutive item failures, last: %w", streak, err))
 	}
 }
 
-// isRunLevel: errors that end the run rather than skip one item.
-func isRunLevel(err error) bool {
-	return errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded) ||
+// isRunLevel: errors that end the run rather than skip one item. A context
+// error is a run-level one only when the run's own context is done: a trigger
+// or request that merely timed out is a failure of that item.
+func isRunLevel(ctx context.Context, err error) bool {
+	return ctx.Err() != nil ||
 		errors.Is(err, gperr.ErrSchemaDrift) ||
 		errors.Is(err, gperr.ErrSignedOut) ||
 		errors.Is(err, gperr.ErrBlocked) ||
@@ -373,16 +572,37 @@ func isRunLevel(err error) bool {
 		errors.Is(err, syscall.ENOSPC)
 }
 
-// processItem downloads every file of one item and publishes them, with the
-// sidecar, only once all of them are complete. On failure nothing is left in
-// <dldir>/<id>/.
-func (e *engine) processItem(ctx context.Context, it Item) (int64, error) {
-	targets, err := e.cfg.Source.DownloadTargets(ctx, it)
-	if err != nil {
-		return 0, fmt.Errorf("download targets: %w", err)
-	}
+var errUnsupportedZip = errors.New("unexpected zip download (motion photos are not supported by the api engine)")
+
+// processItem downloads every file of one item and publishes them, then
+// writes the sidecar, only once all of them are complete. On failure nothing
+// is left in <dldir>/<id>/.
+func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
+	it := j.item
+	targets := j.targets
 	if len(targets) == 0 {
 		return 0, errors.New("no download target for the item")
+	}
+	if e.cfg.Now().Sub(j.resolvedAt) > e.cfg.TargetsMaxAge {
+		// Short-lived URLs (videos) waited too long for a free worker.
+		m, err := e.cfg.Source.DownloadTargets(ctx, []Item{it})
+		if err != nil {
+			return 0, fmt.Errorf("download targets (refresh): %w", err)
+		}
+		if targets = m[it.Key]; len(targets) == 0 {
+			return 0, errors.New("no download target for the item")
+		}
+	}
+	for _, t := range targets {
+		if err := dlmgr.ValidateDownloadURL(t.URL); err != nil {
+			return 0, err
+		}
+		if t.FileName == "" {
+			return 0, errors.New("the source gave no expected file name for a download")
+		}
+		if t.IsOriginal || t.IsEdited {
+			it.Edited = true
+		}
 	}
 
 	results := make([]dlmgr.Result, 0, len(targets))
@@ -392,9 +612,12 @@ func (e *engine) processItem(ctx context.Context, it Item) (int64, error) {
 		}
 	}
 	for _, t := range targets {
-		res, err := e.cfg.Downloader.Fetch(ctx, t.URL)
+		res, err := e.cfg.Downloader.Fetch(ctx, dlmgr.Request{URL: t.URL, ExpectName: t.FileName, AnyExt: t.IsEdited})
 		if err != nil {
 			discardAll()
+			if errors.Is(err, dlmgr.ErrInterrupted) && e.diskLow() {
+				return 0, fmt.Errorf("download interrupted with the disk almost full: %w", syscall.ENOSPC)
+			}
 			return 0, fmt.Errorf("download: %w", err)
 		}
 		results = append(results, res)
@@ -408,6 +631,9 @@ func (e *engine) processItem(ctx context.Context, it Item) (int64, error) {
 	names, err := finalNames(targets, results)
 	if err != nil {
 		discardAll()
+		if errors.Is(err, errUnsupportedZip) {
+			e.log.Warn().Str("id", it.Key).Msg("zip download rejected: the item is probably a motion photo, which the api engine cannot save; use -engine dom for it")
+		}
 		return 0, err
 	}
 	var total int64
@@ -415,7 +641,7 @@ func (e *engine) processItem(ctx context.Context, it Item) (int64, error) {
 		total += r.Bytes
 	}
 
-	stage, err := os.MkdirTemp(e.tmpDir, "stage-*")
+	stage, err := os.MkdirTemp(e.tmpDir, tmpStagePrefix+"*")
 	if err != nil {
 		discardAll()
 		return 0, err
@@ -433,17 +659,29 @@ func (e *engine) processItem(ctx context.Context, it Item) (int64, error) {
 			return 0, err
 		}
 	}
-
-	if e.cfg.Sidecars {
-		if err := sidecar.Write(e.cfg.DownloadDir, buildSidecar(it, names)); err != nil {
-			return 0, fmt.Errorf("sidecar: %w", err)
-		}
-	}
-	if err := publish(stage, filepath.Join(e.cfg.DownloadDir, it.Key), names); err != nil {
+	// Media files are not fsynced (the cost on a hard disk is high): after a
+	// power loss an empty file may be published; the next run re-downloads it
+	// because an item counts as downloaded only with a non-empty file.
+	if err := publish(stage, filepath.Join(e.cfg.DownloadDir, it.Key)); err != nil {
 		return 0, err
+	}
+	if e.cfg.Sidecars {
+		// After the publish: a crash in between leaves a downloaded item without
+		// sidecar, never a sidecar describing files that are not there.
+		if err := sidecar.Write(e.cfg.DownloadDir, buildSidecar(it, names)); err != nil {
+			if errors.Is(err, syscall.ENOSPC) {
+				return 0, fmt.Errorf("sidecar: %w", err)
+			}
+			e.log.Error().Err(err).Str("id", it.Key).Msg("item downloaded but its sidecar could not be written")
+		}
 	}
 	e.log.Debug().Str("id", it.Key).Strs("files", names).Int64("bytes", total).Msg("item downloaded")
 	return total, nil
+}
+
+func (e *engine) diskLow() bool {
+	free, err := e.cfg.FreeBytes(e.cfg.DownloadDir)
+	return err == nil && free < e.cfg.MinFreeBytes
 }
 
 // finalNames picks the file name of each result: Chrome's suggested name (the
@@ -462,7 +700,7 @@ func finalNames(targets []Target, results []dlmgr.Result) ([]string, error) {
 			return nil, fmt.Errorf("no usable file name (suggested %q, source %q)", results[i].SuggestedFilename, t.FileName)
 		}
 		if strings.HasSuffix(strings.ToLower(name), ".zip") && !strings.HasSuffix(strings.ToLower(t.FileName), ".zip") {
-			return nil, fmt.Errorf("unexpected zip download %q (expected %q)", name, t.FileName)
+			return nil, fmt.Errorf("%w: %q (expected %q)", errUnsupportedZip, name, t.FileName)
 		}
 		if t.IsOriginal {
 			ext := filepath.Ext(name)
@@ -477,27 +715,32 @@ func finalNames(targets []Target, results []dlmgr.Result) ([]string, error) {
 	return names, nil
 }
 
-// publish moves the staged files into dst. A missing dst appears in one
-// atomic rename of the whole staging directory. A leftover dst without any
-// non-empty file (a stale empty placeholder) receives the files one by one.
-func publish(stage, dst string, names []string) error {
-	if _, err := os.Lstat(dst); errors.Is(err, os.ErrNotExist) {
-		return os.Rename(stage, dst)
-	} else if err != nil {
+// publish makes the staged files appear as dst. A missing dst appears in one
+// atomic rename of the whole staging directory. A leftover dst (an empty
+// placeholder of an old crash) is replaced the same way, so the only visible
+// states are "absent" and "complete"; it is removed only when it holds nothing
+// but empty files.
+func publish(stage, dst string) error {
+	entries, err := os.ReadDir(dst)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
 		return err
-	}
-	var placed []string
-	for _, n := range names {
-		to := filepath.Join(dst, n)
-		if err := os.Rename(filepath.Join(stage, n), to); err != nil {
-			for _, p := range placed {
-				_ = os.Remove(p)
+	default:
+		for _, en := range entries {
+			info, err := en.Info()
+			if err != nil {
+				return err
 			}
+			if !info.Mode().IsRegular() || info.Size() > 0 {
+				return fmt.Errorf("%s already holds %q, refusing to replace it", filepath.Base(dst), en.Name())
+			}
+		}
+		if err := os.RemoveAll(dst); err != nil {
 			return err
 		}
-		placed = append(placed, to)
 	}
-	return nil
+	return os.Rename(stage, dst)
 }
 
 func buildSidecar(it Item, files []string) sidecar.Meta {
@@ -536,12 +779,20 @@ type budget struct {
 	remaining int
 	inflight  int
 	cancelled bool
+	stop      func() bool
+}
+
+// want is the number of places still open.
+func (b *budget) want() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.remaining
 }
 
 func newBudget(ctx context.Context, n int) *budget {
 	b := &budget{remaining: n}
 	b.cond = sync.NewCond(&b.mu)
-	context.AfterFunc(ctx, func() {
+	b.stop = context.AfterFunc(ctx, func() {
 		b.mu.Lock()
 		b.cancelled = true
 		b.cond.Broadcast()

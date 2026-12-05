@@ -39,7 +39,7 @@ func TestDownloadsMissingAndSkipsExisting(t *testing.T) {
 	}
 	for _, id := range []string{k[0], k[2], k[3]} {
 		got := readFile(t, filepath.Join(dldir, id, id+".jpg"))
-		if got != "bytes of https://dl.test/"+id {
+		if got != "bytes of "+dlURL(id) {
 			t.Errorf("%s: content %q", id, got)
 		}
 		if !exists(filepath.Join(dldir, ".meta", id+".json")) {
@@ -69,20 +69,20 @@ func TestEditedItemGetsBothFiles(t *testing.T) {
 	src.details[id] = Details{FileName: "IMG_0001.jpg", Edited: true, Caption: "a caption", Camera: "Test Cam"}
 	src.targets = func(it Item) []Target {
 		return []Target{
-			{URL: "https://dl.test/edit", FileName: it.FileName},
-			{URL: "https://dl.test/orig", FileName: it.FileName, IsOriginal: true},
+			{URL: "https://lh3.googleusercontent.com/pw/edit", FileName: it.FileName, IsEdited: true},
+			{URL: "https://lh3.googleusercontent.com/pw/orig", FileName: it.FileName, IsOriginal: true},
 		}
 	}
 	dl := newDL(t, dldir)
-	dl.suggested["https://dl.test/edit"] = "IMG_0001.jpg"
-	dl.suggested["https://dl.test/orig"] = "IMG_0001.jpg"
+	dl.suggested["https://lh3.googleusercontent.com/pw/edit"] = "IMG_0001.jpg"
+	dl.suggested["https://lh3.googleusercontent.com/pw/orig"] = "IMG_0001.jpg"
 	if _, err := Run(context.Background(), quietCfg(dldir, src, dl)); err != nil {
 		t.Fatal(err)
 	}
-	if got := readFile(t, filepath.Join(dldir, id, "IMG_0001.jpg")); got != "bytes of https://dl.test/edit" {
+	if got := readFile(t, filepath.Join(dldir, id, "IMG_0001.jpg")); got != "bytes of https://lh3.googleusercontent.com/pw/edit" {
 		t.Errorf("edit content %q", got)
 	}
-	if got := readFile(t, filepath.Join(dldir, id, "IMG_0001_original.jpg")); got != "bytes of https://dl.test/orig" {
+	if got := readFile(t, filepath.Join(dldir, id, "IMG_0001_original.jpg")); got != "bytes of https://lh3.googleusercontent.com/pw/orig" {
 		t.Errorf("original content %q", got)
 	}
 	var meta map[string]any
@@ -107,12 +107,12 @@ func TestSecondFileFailureWritesNothing(t *testing.T) {
 	src.details[id] = Details{FileName: "IMG_0001.jpg", Edited: true}
 	src.targets = func(it Item) []Target {
 		return []Target{
-			{URL: "https://dl.test/edit", FileName: it.FileName},
-			{URL: "https://dl.test/orig", FileName: it.FileName, IsOriginal: true},
+			{URL: "https://lh3.googleusercontent.com/pw/edit", FileName: it.FileName, IsEdited: true},
+			{URL: "https://lh3.googleusercontent.com/pw/orig", FileName: it.FileName, IsOriginal: true},
 		}
 	}
 	dl := newDL(t, dldir)
-	dl.errs["https://dl.test/orig"] = dlmgr.ErrStalled
+	dl.errs["https://lh3.googleusercontent.com/pw/orig"] = dlmgr.ErrStalled
 	sum, err := Run(context.Background(), quietCfg(dldir, src, dl))
 	if err != nil {
 		t.Fatal(err)
@@ -237,8 +237,8 @@ func TestFailedFileRewrittenPerRun(t *testing.T) {
 	k := ids(5)
 	// k0 failed before, succeeds now. k1 failed before, fails again.
 	// k2 failed before and is not listed this run (kept). k3 failed before
-	// but now has files (dropped). k4 is a new failure.
-	src := newSource(day(k[0], 5), day(k[1], 4), day(k[4], 3))
+	// and is listed with files on disk (dropped). k4 is a new failure.
+	src := newSource(day(k[0], 5), day(k[1], 4), day(k[4], 3), day(k[3], 2))
 	old := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339)
 	prev := ""
 	for _, id := range []string{k[0], k[1], k[2], k[3]} {
@@ -249,8 +249,8 @@ func TestFailedFileRewrittenPerRun(t *testing.T) {
 	}
 	placeholder(t, dldir, k[3], "now.jpg", "x")
 	dl := newDL(t, dldir)
-	dl.errs["https://dl.test/"+k[1]] = dlmgr.ErrInterrupted
-	dl.errs["https://dl.test/"+k[4]] = errors.New("boom\twith\ttabs\nand newline")
+	dl.errs[dlURL(k[1])] = dlmgr.ErrInterrupted
+	dl.errs[dlURL(k[4])] = errors.New("boom\twith\ttabs\nand newline")
 	sum, err := Run(context.Background(), quietCfg(dldir, src, dl))
 	if err != nil {
 		t.Fatal(err)
@@ -310,7 +310,7 @@ func TestConsecutiveFailuresStopTheRun(t *testing.T) {
 	src := newSource(items...)
 	dl := newDL(t, dldir)
 	for _, id := range k {
-		dl.errs["https://dl.test/"+id] = dlmgr.ErrStartTimeout
+		dl.errs[dlURL(id)] = dlmgr.ErrStartTimeout
 	}
 	cfg := quietCfg(dldir, src, dl)
 	cfg.MaxFailures = 3
@@ -337,7 +337,7 @@ func TestSuccessResetsStreakAndPreviouslyFailedDontCount(t *testing.T) {
 	dl := newDL(t, dldir)
 	// fail, fail, ok, fail, fail, ok ...: never 3 in a row
 	for _, i := range []int{0, 1, 3, 4, 6, 7} {
-		dl.errs["https://dl.test/"+k[i]] = dlmgr.ErrStalled
+		dl.errs[dlURL(k[i])] = dlmgr.ErrStalled
 	}
 	cfg := quietCfg(dldir, src, dl)
 	cfg.MaxFailures = 3
@@ -367,7 +367,7 @@ func TestLimitStopsAfterNNewItems(t *testing.T) {
 	src := newSource(items...)
 	dl := newDL(t, dldir)
 	placeholder(t, dldir, k[0], "have.jpg", "x")
-	dl.errs["https://dl.test/"+k[1]] = dlmgr.ErrStalled // a failure gives its place back
+	dl.errs[dlURL(k[1])] = dlmgr.ErrStalled // a failure gives its place back
 	cfg := quietCfg(dldir, src, dl)
 	cfg.Limit = 3
 	sum, err := Run(context.Background(), cfg)
@@ -471,7 +471,7 @@ func TestRunLevelErrorsAreFatalAndNotRecorded(t *testing.T) {
 		"blocked":                  {func(s *fakeSource, _ *fakeDL, _ string) { s.detailsErr = gperr.ErrBlocked }, gperr.ErrBlocked},
 		"schema drift":             {func(s *fakeSource, _ *fakeDL, _ string) { s.listErr = fmt.Errorf("canary: %w", gperr.ErrSchemaDrift) }, gperr.ErrSchemaDrift},
 		"disk full": {func(_ *fakeSource, d *fakeDL, id string) {
-			d.errs["https://dl.test/"+id] = fmt.Errorf("write: %w", &os.PathError{Op: "write", Path: "x", Err: syscall.ENOSPC})
+			d.errs[dlURL(id)] = fmt.Errorf("write: %w", &os.PathError{Op: "write", Path: "x", Err: syscall.ENOSPC})
 		}, syscall.ENOSPC},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -505,16 +505,14 @@ func TestSignedOutMidRunStopsAndLeavesNothing(t *testing.T) {
 		items = append(items, day(id, 10-i))
 	}
 	src := newSource(items...)
-	src.targetsErr = func(it Item) error {
-		if it.Key == k[2] {
-			return gperr.ErrSignedOut
-		}
-		return nil
-	}
 	dl := newDL(t, dldir)
+	dl.errs[dlURL(k[2])] = gperr.ErrSignedOut // the session dies while fetching the third item
 	_, err := Run(context.Background(), quietCfg(dldir, src, dl))
 	if !errors.Is(err, gperr.ErrSignedOut) {
 		t.Fatalf("got %v", err)
+	}
+	if !exists(filepath.Join(dldir, k[0])) || !exists(filepath.Join(dldir, k[1])) {
+		t.Error("items before the sign-out are missing")
 	}
 	if exists(filepath.Join(dldir, k[2])) || exists(filepath.Join(dldir, k[3])) {
 		t.Error("items after the sign-out were written")
@@ -811,13 +809,17 @@ func TestEngineWithRealManagerAttributesByURL(t *testing.T) {
 	}
 	src := newSource(items...)
 	src.targets = func(it Item) []Target {
-		return []Target{{URL: "https://photos.example.test/pw/" + it.Key + "PADPADPADPADPADPAD=s0-d-I?authuser=0", FileName: it.FileName}}
+		return []Target{{URL: "https://lh3.googleusercontent.com/pw/" + it.Key + "PADPADPADPADPADPAD=s0-d-I?authuser=0", FileName: it.FileName}}
 	}
 
+	nameOf := func(u string) string {
+		i := strings.Index(u, "/pw/") + len("/pw/")
+		return u[i:i+len(ids(1)[0])] + ".jpg"
+	}
 	var m *dlmgr.Manager
 	m = dlmgr.New(dlmgr.Config{
 		Dir: tmp, Slots: 4,
-		Trigger: func(ctx context.Context, slot int, url string) error {
+		Trigger: func(ctx context.Context, url string) error {
 			// Chrome answers asynchronously; the GUID has nothing to do with the item.
 			go func() {
 				time.Sleep(time.Duration(len(url)%7) * time.Millisecond)
@@ -825,12 +827,12 @@ func TestEngineWithRealManagerAttributesByURL(t *testing.T) {
 				// a stale download from an earlier, abandoned item shows up first
 				stale := "STALE-" + guid
 				_ = os.WriteFile(filepath.Join(tmp, stale), []byte("stale"), 0o600)
-				m.HandleEvent(&browser.EventDownloadWillBegin{GUID: stale, URL: "https://photos.example.test/pw/OLDOLDOLDOLDOLDOLDOLDOLD=s0-d-I", SuggestedFilename: "stale.jpg"})
+				m.HandleEvent(&browser.EventDownloadWillBegin{GUID: stale, URL: "https://lh3.googleusercontent.com/pw/OLDOLDOLDOLDOLDOLDOLDOLD=s0-d-I", SuggestedFilename: "stale.jpg"})
 				// progress of our download arrives before its begin event
 				data := "content-of " + url
 				_ = os.WriteFile(filepath.Join(tmp, guid), []byte(data), 0o600)
 				m.HandleEvent(&browser.EventDownloadProgress{GUID: guid, State: browser.DownloadProgressStateCompleted, ReceivedBytes: float64(len(data)), TotalBytes: float64(len(data))})
-				m.HandleEvent(&browser.EventDownloadWillBegin{GUID: guid, URL: url, SuggestedFilename: "ignored-" + guid[len(guid)-4:] + ".jpg"})
+				m.HandleEvent(&browser.EventDownloadWillBegin{GUID: guid, URL: url, SuggestedFilename: nameOf(url)})
 			}()
 			return nil
 		},

@@ -20,6 +20,7 @@ import (
 func item(key string, t time.Time, offset time.Duration) Item {
 	return Item{
 		Key:         key,
+		DedupKey:    "DEDUP-" + key,
 		CaptureMs:   t.UnixMilli(),
 		TZOffsetMs:  offset.Milliseconds(),
 		HasTZOffset: true,
@@ -47,6 +48,9 @@ type fakeSource struct {
 	pageSize int
 	details  map[string]Details
 	targets  func(Item) []Target
+	// calls
+	detailsKeys [][]string
+	targetCalls [][]string
 
 	listErr    error
 	detailsErr error
@@ -88,6 +92,7 @@ func (s *fakeSource) ListPage(ctx context.Context, cursor string, from, to time.
 func (s *fakeSource) Details(ctx context.Context, keys []string) (map[string]Details, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.detailsKeys = append(s.detailsKeys, append([]string(nil), keys...))
 	if s.detailsErr != nil {
 		return nil, s.detailsErr
 	}
@@ -102,17 +107,30 @@ func (s *fakeSource) Details(ctx context.Context, keys []string) (map[string]Det
 	return out, nil
 }
 
-func (s *fakeSource) DownloadTargets(ctx context.Context, it Item) ([]Target, error) {
-	if s.targetsErr != nil {
-		if err := s.targetsErr(it); err != nil {
-			return nil, err
+func (s *fakeSource) DownloadTargets(ctx context.Context, items []Item) (map[string][]Target, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string][]Target{}
+	var keys []string
+	for _, it := range items {
+		keys = append(keys, it.Key)
+		if s.targetsErr != nil {
+			if err := s.targetsErr(it); err != nil {
+				return nil, err
+			}
+		}
+		if s.targets != nil {
+			out[it.Key] = s.targets(it)
+		} else {
+			out[it.Key] = []Target{{URL: dlURL(it.Key), FileName: it.FileName}}
 		}
 	}
-	if s.targets != nil {
-		return s.targets(it), nil
-	}
-	return []Target{{URL: "https://dl.test/" + it.Key, FileName: it.FileName}}, nil
+	s.targetCalls = append(s.targetCalls, keys)
+	return out, nil
 }
+
+// dlURL is the test download URL of an item (an allowed Google host).
+func dlURL(key string) string { return "https://lh3.googleusercontent.com/pw/" + key }
 
 func (s *fakeSource) Albums(ctx context.Context) ([]Album, error) { return s.albums, nil }
 
@@ -130,6 +148,7 @@ type fakeDL struct {
 	suggested map[string]string // url -> suggested file name
 	errs      map[string]error  // url -> failure
 	fetched   []string
+	requests  []dlmgr.Request
 	hook      func(ctx context.Context, url string) error // runs before the download completes
 
 	cur, max atomic.Int32
@@ -144,7 +163,8 @@ func newDL(t *testing.T, dldir string) *fakeDL {
 	return &fakeDL{dir: dir, suggested: map[string]string{}, errs: map[string]error{}}
 }
 
-func (d *fakeDL) Fetch(ctx context.Context, url string) (dlmgr.Result, error) {
+func (d *fakeDL) Fetch(ctx context.Context, req dlmgr.Request) (dlmgr.Result, error) {
+	url := req.URL
 	n := d.cur.Add(1)
 	defer d.cur.Add(-1)
 	for {
@@ -157,6 +177,7 @@ func (d *fakeDL) Fetch(ctx context.Context, url string) (dlmgr.Result, error) {
 	d.n++
 	guid := "guid-" + strconv.Itoa(d.n)
 	d.fetched = append(d.fetched, url)
+	d.requests = append(d.requests, req)
 	err := d.errs[url]
 	name := d.suggested[url]
 	hook := d.hook
