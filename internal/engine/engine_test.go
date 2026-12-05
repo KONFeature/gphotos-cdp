@@ -142,28 +142,26 @@ func TestSecondFileFailureWritesNothing(t *testing.T) {
 	}
 }
 
-func TestMTimeFromOffsetMs(t *testing.T) {
+func TestMTimeIsTheCaptureInstant(t *testing.T) {
 	old := time.Local
 	defer func() { time.Local = old }()
 	time.Local = time.FixedZone("TESTZONE", -5*3600)
 
-	// 03:04:05 UTC with a +1h zone: the photo's wall clock is 04:04:05, which
-	// stock interprets in the local zone.
-	it := item("AF1QipTEST0001", time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), time.Hour)
-	want := time.Date(2026, 1, 2, 4, 4, 5, 0, time.Local)
-	if got := it.MTime(); !got.Equal(want) {
-		t.Errorf("MTime = %v, want %v", got, want)
+	// The offset of the photo's own zone must not move the instant (stock parses
+	// the shown date with its GMT label: the instant).
+	instant := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	it := item("AF1QipTEST0001", instant, time.Hour)
+	if got := it.MTime(); !got.Equal(instant) {
+		t.Errorf("MTime = %v, want the instant %v", got, instant)
 	}
-	// negative offset and date rollover
 	it = item("AF1QipTEST0002", time.Date(2026, 1, 1, 2, 0, 30, 0, time.UTC), -5*time.Hour-30*time.Minute)
-	want = time.Date(2025, 12, 31, 20, 30, 30, 0, time.Local)
-	if got := it.MTime(); !got.Equal(want) {
-		t.Errorf("MTime = %v, want %v", got, want)
+	if got := it.MTime(); !got.Equal(time.Date(2026, 1, 1, 2, 0, 30, 0, time.UTC)) {
+		t.Errorf("MTime = %v", got)
 	}
-	// no offset: the capture instant itself
-	it = item("AF1QipTEST0003", time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), 0)
+	// no offset: the same; milliseconds are dropped, seconds kept
+	it = item("AF1QipTEST0003", instant.Add(900*time.Millisecond), 0)
 	it.HasTZOffset = false
-	if got := it.MTime(); !got.Equal(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)) {
+	if got := it.MTime(); !got.Equal(instant) {
 		t.Errorf("no-offset MTime = %v", got)
 	}
 
@@ -178,7 +176,7 @@ func TestMTimeFromOffsetMs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := time.Date(2026, 1, 2, 4, 4, 5, 0, time.Local); !st.ModTime().Equal(want) {
+	if want := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC); !st.ModTime().Equal(want) {
 		t.Errorf("file mtime %v, want %v", st.ModTime(), want)
 	}
 }

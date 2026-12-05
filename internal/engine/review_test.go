@@ -289,9 +289,9 @@ func TestMTimeWithoutOffsetSurvivesDSTFallBack(t *testing.T) {
 	if got := it.MTime(); !got.Equal(instant) {
 		t.Errorf("MTime = %v, want the instant %v", got, instant)
 	}
-	// With an offset the wall clock is read in Local like stock does.
+	// With an offset it is still the instant (not the wall clock read in Local).
 	it = item("AF1QipTEST0010", time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC), time.Hour)
-	if got, want := it.MTime(), time.Date(2026, 3, 1, 11, 0, 0, 0, paris); !got.Equal(want) {
+	if got, want := it.MTime(), time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC); !got.Equal(want) {
 		t.Errorf("MTime = %v, want %v", got, want)
 	}
 }

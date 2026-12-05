@@ -46,7 +46,12 @@ type Config struct {
 	Limit    int       // stop after this many new items; negative = no limit
 	Workers  int       // concurrent items (1..8, default 4)
 
-	MaxFailures int // consecutive item failures that end the run; 0 = no cap
+	// MaxFailures: consecutive failures of new items that end the run; 0 = no
+	// cap. Items that were already in .failed count towards their own streak,
+	// which ends the run at 4 x MaxFailures, so a night where Google refuses
+	// everything still stops. Known-permanent errors (zip downloads) count in
+	// neither.
+	MaxFailures int
 	Sidecars    bool
 	Removed     bool // write .removed after a complete library listing
 	// IncludeArchived also downloads archived items. By default they are
@@ -67,8 +72,11 @@ type Config struct {
 	MinFreeBytes uint64
 	Now          func() time.Time
 
-	ProgressEvery time.Duration // default 10s
-	Logger        zerolog.Logger
+	// NoProgressTimeout ends the run when nothing moved for this long (no item
+	// finished, no listing request answered, no download bytes): default 20 min.
+	NoProgressTimeout time.Duration
+	ProgressEvery     time.Duration // default 10s
+	Logger            zerolog.Logger
 }
 
 // Summary is the outcome of a run.
@@ -97,6 +105,9 @@ func Run(ctx context.Context, cfg Config) (sum Summary, err error) {
 		cfg.Workers = 4
 	}
 	cfg.Workers = min(cfg.Workers, maxWorkers)
+	if cfg.NoProgressTimeout <= 0 {
+		cfg.NoProgressTimeout = 20 * time.Minute
+	}
 	if cfg.ProgressEvery <= 0 {
 		cfg.ProgressEvery = 10 * time.Second
 	}
@@ -141,6 +152,7 @@ type engine struct {
 	dlStart                   atomic.Int64 // unix nano when the download phase began
 	toDo                      atomic.Int64 // items the download phase is going to process
 	done                      atomic.Int64 // items finished (ok or failed)
+	progress                  atomic.Int64 // bumped by anything that moved (deadman)
 }
 
 func (e *engine) summary() Summary {
@@ -228,7 +240,17 @@ func (e *engine) list(ctx context.Context, local map[string]struct{}) (missing [
 	if limited && stopAt > 0 {
 		stopAt += max(e.cfg.MaxFailures, 5)
 	}
-	enough := func() bool { return limited && len(missing) >= stopAt }
+	// Items that failed in an earlier run and are retried do not count: they would
+	// eat the -n window on every run when they fail every time.
+	counted, fresh := 0, 0
+	enough := func() bool {
+		for ; counted < len(missing); counted++ {
+			if !e.fails.wasFailing(missing[counted].Key) {
+				fresh++
+			}
+		}
+		return limited && fresh >= stopAt
+	}
 
 	if e.cfg.Album != "" {
 		missing, err = e.listAlbum(ctx, local, enough)
@@ -318,7 +340,8 @@ func libraryByDedup(ctx context.Context, src Source, log zerolog.Logger) (map[st
 	if _, err := p.each(ctx, func(items []Item) (bool, error) {
 		for _, it := range items {
 			if it.DedupKey == "" {
-				return false, fmt.Errorf("%w: library item without dedup key", gperr.ErrSchemaDrift)
+				log.Warn().Str("id", it.Key).Msg("library item without a dedup key, it cannot be matched with album items")
+				continue
 			}
 			if _, dup := byDedup[it.DedupKey]; !dup {
 				byDedup[it.DedupKey] = it
@@ -386,13 +409,14 @@ type job struct {
 
 // runState is the failure accounting shared by the workers.
 type runState struct {
-	mu     sync.Mutex
-	streak int
-	fatal  error
+	mu         sync.Mutex
+	streak     int // consecutive failures of items that were not in .failed
+	prevStreak int // consecutive failures of items that already were
+	fatal      error
 }
 
-func (e *engine) download(ctx context.Context, missing []Item) error {
-	ctx, cancel := context.WithCancel(ctx)
+func (e *engine) download(parent context.Context, missing []Item) error {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
 	e.toDo.Store(int64(len(missing)))
@@ -430,11 +454,16 @@ func (e *engine) download(ctx context.Context, missing []Item) error {
 	}
 
 	stopProgress := e.progressLogger(ctx)
+	stopDeadman := e.deadman(ctx, setFatal)
 	e.feed(ctx, missing, budget, jobs)
 	close(jobs)
 	wg.Wait()
 	stopProgress()
+	stopDeadman()
 
+	if err := parent.Err(); err != nil {
+		return err // cancelled from outside: report that, not a consequence of it
+	}
 	st.mu.Lock()
 	fatal := st.fatal
 	st.mu.Unlock()
@@ -442,6 +471,48 @@ func (e *engine) download(ctx context.Context, missing []Item) error {
 		return fatal
 	}
 	return ctx.Err()
+}
+
+// activityReporter is implemented by downloaders that can tell whether bytes
+// are still coming (dlmgr.Manager).
+type activityReporter interface{ Activity() int64 }
+
+// deadman ends the run when nothing moved for NoProgressTimeout: no item
+// finished, no targets were resolved and the downloader saw no event.
+func (e *engine) deadman(ctx context.Context, setFatal func(error)) (stop func()) {
+	done := make(chan struct{})
+	timeout := e.cfg.NoProgressTimeout
+	tick := min(max(timeout/10, 5*time.Millisecond), 30*time.Second)
+	mark := func() int64 {
+		n := e.progress.Load()
+		if a, ok := e.cfg.Downloader.(activityReporter); ok {
+			n += a.Activity()
+		}
+		return n
+	}
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		t := time.NewTicker(tick)
+		defer t.Stop()
+		last, since := mark(), time.Now()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if cur := mark(); cur != last {
+					last, since = cur, time.Now()
+				} else if time.Since(since) >= timeout {
+					setFatal(fmt.Errorf("no progress for %s: the run is stuck", timeout))
+					return
+				}
+			}
+		}
+	}()
+	return func() { close(done); <-exited }
 }
 
 // feed resolves details and download targets chunk by chunk (about 50 items
@@ -452,7 +523,9 @@ func (e *engine) feed(ctx context.Context, missing []Item, b *budget, jobs chan<
 		n := min(detailsChunk, max(1, b.want()))
 		chunk := append([]Item(nil), missing[i:min(i+n, len(missing))]...)
 		i += len(chunk)
-		for _, j := range e.resolveChunk(ctx, chunk) {
+		resolved := e.resolveChunk(ctx, chunk)
+		e.progress.Add(1)
+		for _, j := range resolved {
 			if j.err == nil && j.item.Archived && !e.cfg.IncludeArchived {
 				// The stock tool reads the main grid, which hides archived items.
 				e.skippedArchived.Add(1)
@@ -564,13 +637,14 @@ func (e *engine) handle(ctx context.Context, j job, b *budget, st *runState, set
 		bytes, err = e.processItem(ctx, j)
 	}
 	e.done.Add(1)
+	e.progress.Add(1)
 	if err == nil {
 		e.downloaded.Add(1)
 		e.bytes.Add(bytes)
 		b.success()
 		e.fails.resolved(id)
 		st.mu.Lock()
-		st.streak = 0
+		st.streak, st.prevStreak = 0, 0
 		st.mu.Unlock()
 		return
 	}
@@ -589,6 +663,7 @@ func (e *engine) handle(ctx context.Context, j job, b *budget, st *runState, set
 	}
 	e.failed.Add(1)
 	e.log.Warn().Err(err).Str("id", id).Msg("item failed, skipping")
+	wasFailing := e.fails.wasFailing(id)
 	e.fails.record(id, time.Now(), err)
 	if werr := e.fails.flushIfDue(time.Now()); werr != nil {
 		setFatal(werr)
@@ -603,11 +678,15 @@ func (e *engine) handle(ctx context.Context, j job, b *budget, st *runState, set
 	}
 
 	st.mu.Lock()
-	if !e.fails.wasFailing(id) {
-		st.streak++
+	if !errors.Is(err, errUnsupportedZip) { // permanent: it will fail on every run
+		if wasFailing {
+			st.prevStreak++
+		} else {
+			st.streak++
+		}
 	}
-	tooMany := e.cfg.MaxFailures > 0 && st.streak >= e.cfg.MaxFailures
-	streak := st.streak
+	tooMany := e.cfg.MaxFailures > 0 && (st.streak >= e.cfg.MaxFailures || st.prevStreak >= 4*e.cfg.MaxFailures)
+	streak := max(st.streak, st.prevStreak)
 	st.mu.Unlock()
 	if tooMany {
 		if e.cfg.CheckSession != nil {
@@ -681,7 +760,14 @@ func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
 		}
 	}
 	for _, t := range targets {
-		res, err := e.cfg.Downloader.Fetch(ctx, dlmgr.Request{URL: t.URL, ExpectName: t.FileName, AnyExt: t.IsEdited})
+		req := dlmgr.Request{URL: t.URL, ExpectName: t.FileName, AnyExt: t.IsEdited}
+		if !t.IsEdited {
+			// The details give the size of the original: exact for the original of
+			// an edited item, a plain photo and a video. The edited version's size
+			// is not known.
+			req.ExpectSize = it.Size
+		}
+		res, err := e.cfg.Downloader.Fetch(ctx, req)
 		if err != nil {
 			discardAll()
 			if errors.Is(err, dlmgr.ErrInterrupted) && e.diskLow() {
@@ -746,6 +832,13 @@ func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
 	}
 	e.log.Debug().Str("id", it.Key).Strs("files", names).Int64("bytes", total).Msg("item downloaded")
 	return total, nil
+}
+
+// DiskAlmostFull reports whether less than the default minimum (2 GiB) is free on the
+// filesystem of dir; an unreadable value is "no".
+func DiskAlmostFull(dir string) bool {
+	free, err := freeBytes(dir)
+	return err == nil && free < defaultMinFree
 }
 
 func (e *engine) diskLow() bool {
