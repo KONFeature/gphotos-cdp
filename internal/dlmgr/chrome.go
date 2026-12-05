@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
@@ -37,14 +38,21 @@ func NewChrome(ctx context.Context, cfg Config) (*Manager, error) {
 	cfg.Cancel = func(cctx context.Context, guid string) error {
 		return browser.CancelDownload(guid).Do(cdp.WithExecutor(cctx, c.Browser))
 	}
+	if cfg.StartGate <= 0 {
+		cfg.StartGate = time.Millisecond // each click has its own frame: starts need no serialising
+	}
 	cfg.Trigger = func(tctx context.Context, rawURL string) error { return clickAnchor(ctx, tctx, rawURL) }
 	m := New(cfg)
 	chromedp.ListenBrowser(ctx, m.HandleEvent)
 	return m, nil
 }
 
-// clickAnchor runs the click in the page of pageCtx, bounded by tctx. The URL
-// is JSON-encoded into the expression (and was validated by Fetch). The
+// clickAnchor runs the click in the page of pageCtx, bounded by tctx, inside a
+// hidden iframe of its own: a second click in the same frame cancels a
+// navigation that has not committed yet (the download is lost), and a start can
+// take a second or more, so top-frame clicks had to be serialised (3x slower
+// on 120 photos). The URL is JSON-encoded into the expression (and was
+// validated by Fetch). The
 // click is evaluated with a user gesture so Chrome does not throttle
 // repeated script-started downloads. The page location is read back: a dead
 // session shows up as a sign-in page.
@@ -53,9 +61,10 @@ func clickAnchor(pageCtx, tctx context.Context, rawURL string) error {
 	if err != nil {
 		return err
 	}
-	js := `(function(u){const a=document.createElement('a');a.href=u;a.download='';a.rel='noopener';` +
-		`a.style.display='none';(document.body||document.documentElement).appendChild(a);a.click();a.remove();` +
-		`return location.href})(` + string(u) + `)`
+	js := `(function(u){const f=document.createElement('iframe');f.style.display='none';` +
+		`(document.body||document.documentElement).appendChild(f);const d=f.contentDocument;` +
+		`const a=d.createElement('a');a.href=u;a.download='';a.rel='noopener';d.body.appendChild(a);a.click();` +
+		`setTimeout(()=>f.remove(),120000);return location.href})(` + string(u) + `)`
 
 	runCtx, cancel := context.WithCancel(pageCtx)
 	defer cancel()
