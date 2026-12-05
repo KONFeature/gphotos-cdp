@@ -44,7 +44,12 @@ func mapErr(err error, global bool) error {
 	case errors.Is(err, gpweb.ErrSignedOut):
 		return fmt.Errorf("%w (%v)", gperr.ErrSignedOut, err)
 	case errors.As(err, &blocked):
+		if blocked.Status == 0 {
+			return fmt.Errorf("%w: %s", gperr.ErrBlocked, blocked.Reason)
+		}
 		return fmt.Errorf("%w: HTTP %d", gperr.ErrBlocked, blocked.Status)
+	case errors.Is(err, gpweb.ErrSessionRejected):
+		return fmt.Errorf("%w: %v", gperr.ErrBlocked, err)
 	case errors.As(err, &schema) && global:
 		return fmt.Errorf("%w: %v", gperr.ErrSchemaDrift, err)
 	}

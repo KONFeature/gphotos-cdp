@@ -111,6 +111,12 @@ func TestMapErr(t *testing.T) {
 	if !errors.Is(mapErr(&gpweb.ErrBlocked{Status: 429}, false), gperr.ErrBlocked) {
 		t.Error("blocked")
 	}
+	if err := mapErr(&gpweb.ErrBlocked{Reason: "captcha at x"}, false); !errors.Is(err, gperr.ErrBlocked) || !strings.Contains(err.Error(), "captcha") {
+		t.Errorf("page block: %v", err)
+	}
+	if !errors.Is(mapErr(gpweb.ErrSessionRejected, true), gperr.ErrBlocked) {
+		t.Error("a twice-rejected session must stop the run")
+	}
 	schema := &gpweb.SchemaError{RPC: "x", Path: "[0]", Want: "y"}
 	if !errors.Is(mapErr(schema, true), gperr.ErrSchemaDrift) {
 		t.Error("global shape error must be drift")

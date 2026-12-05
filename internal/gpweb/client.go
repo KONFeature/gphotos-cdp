@@ -28,11 +28,29 @@ var (
 	ErrSignedOut = errors.New("gpweb: signed out (login failed)")
 )
 
-// ErrBlocked is an HTTP 401/403/429 from the RPC endpoint. Stop and report; never retry.
-type ErrBlocked struct{ Status int }
+// ErrBlocked is an HTTP 401/403/429 from the RPC endpoint, or a captcha / "unusual
+// traffic" page in the tab (Status 0, Reason set). Stop and report; never retry, no backoff.
+type ErrBlocked struct {
+	Status int
+	Reason string
+}
 
 func (e *ErrBlocked) Error() string {
+	if e.Status == 0 {
+		return "gpweb: blocked: " + e.Reason + ": stop"
+	}
 	return fmt.Sprintf("gpweb: HTTP %d from batchexecute: stop", e.Status)
+}
+
+// ErrSessionRejected: the endpoint answered HTTP 400 again after the session values
+// were read afresh from the page. Stop.
+var ErrSessionRejected = errors.New("gpweb: the session values were rejected twice (HTTP 400): stop")
+
+// PageChecker is implemented by transports that can look at the tab: it is consulted
+// when a response is not what a healthy page returns, so that sign-in and block pages
+// are reported as such before anything is called a schema error.
+type PageChecker interface {
+	CheckPage(ctx context.Context) error
 }
 
 // ErrRPC is a per-call failure reported by the server (wrb.fr with an error code).
@@ -77,14 +95,44 @@ func (c *Client) Invalidate() {
 	c.mu.Unlock()
 }
 
-// do sends one batch of calls, paced, and returns the results by call id.
+// do sends one batch of calls, paced, and returns the results by call id. After an
+// HTTP 400 or an unreadable response the session values are read afresh once.
 func (c *Client) do(ctx context.Context, calls []Call) (map[string]Result, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock() // also serialises requests: pacing is global
+	for attempt := 0; ; attempt++ {
+		results, retry, err := c.attempt(ctx, calls)
+		if err == nil {
+			m := make(map[string]Result, len(results))
+			for _, r := range results {
+				id := r.ID
+				if id == "" {
+					id = "generic"
+				}
+				m[id] = r
+			}
+			return m, nil
+		}
+		if !retry {
+			return nil, err
+		}
+		if attempt > 0 {
+			var se *SchemaError
+			if errors.As(err, &se) {
+				return nil, err
+			}
+			return nil, ErrSessionRejected
+		}
+		c.sess = nil
+	}
+}
+
+// attempt makes one request; retry reports a failure that a fresh session may cure.
+func (c *Client) attempt(ctx context.Context, calls []Call) (results []Result, retry bool, err error) {
 	if c.sess == nil {
 		s, err := c.T.Session(ctx)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		c.sess = &s
 	}
@@ -92,39 +140,43 @@ func (c *Client) do(ctx context.Context, calls []Call) (map[string]Result, error
 		select {
 		case <-time.After(wait):
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 	}
 	c.reqID += 100000
 	path, body, err := BuildRequest(*c.sess, calls, c.reqID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	status, resp, err := c.T.Post(ctx, path, body)
 	c.last = time.Now()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	switch status {
 	case 200:
 	case 401, 403, 429:
-		return nil, &ErrBlocked{Status: status}
-	default:
-		return nil, fmt.Errorf("gpweb: HTTP %d from batchexecute", status)
-	}
-	results, err := ParseResponse(resp)
-	if err != nil {
-		return nil, err
-	}
-	m := make(map[string]Result, len(results))
-	for _, r := range results {
-		id := r.ID
-		if id == "" {
-			id = "generic"
+		return nil, false, &ErrBlocked{Status: status}
+	case 400:
+		if chk, ok := c.T.(PageChecker); ok {
+			if cerr := chk.CheckPage(ctx); cerr != nil {
+				return nil, false, cerr
+			}
 		}
-		m[id] = r
+		return nil, true, fmt.Errorf("gpweb: HTTP 400 from batchexecute")
+	default:
+		return nil, false, fmt.Errorf("gpweb: HTTP %d from batchexecute", status)
 	}
-	return m, nil
+	results, err = ParseResponse(resp)
+	if err != nil {
+		if chk, ok := c.T.(PageChecker); ok {
+			if cerr := chk.CheckPage(ctx); cerr != nil {
+				return nil, false, cerr
+			}
+		}
+		return nil, true, err
+	}
+	return results, false, nil
 }
 
 func (c *Client) one(ctx context.Context, rpc string, data any) (Result, error) {
@@ -145,7 +197,7 @@ func (c *Client) one(ctx context.Context, rpc string, data any) (Result, error) 
 // Cursor is the position of a timeline walk. The zero value starts at the newest item.
 type Cursor struct {
 	PageID   string // nextPageId of the previous page
-	BeforeMs int64  // last item timestamp - 1 of the previous page
+	BeforeMs int64  // last item timestamp of the previous page (items at that ms come again)
 }
 
 // ListPage fetches one timeline page (newest first) and filters it client-side by wall-clock
@@ -178,10 +230,13 @@ func (c *Client) ListPage(ctx context.Context, cur Cursor, from, to time.Time) (
 		items = append(items, it)
 	}
 	reachedFrom := len(all) > 0 && !from.IsZero() && all[len(all)-1].WallClock().Before(from)
-	if nextPage == "" || len(all) == 0 || reachedFrom {
+	if nextPage == "" || reachedFrom {
 		return items, Cursor{}, true, nil
 	}
-	return items, Cursor{PageID: nextPage, BeforeMs: lastMs - 1}, false, nil
+	// BeforeMs is the last timestamp itself, not minus one: items sharing a millisecond
+	// across the page boundary would be lost otherwise. The caller drops the repeats by key
+	// and bounds empty and repeated pages.
+	return items, Cursor{PageID: nextPage, BeforeMs: lastMs}, false, nil
 }
 
 // Details fetches file name, size, camera etc. for keys, BatchSize calls per request.

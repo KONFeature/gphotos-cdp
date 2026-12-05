@@ -3,8 +3,10 @@ package gpweb
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"reflect"
 	"regexp"
+	"strings"
 )
 
 // RPC ids this package may send. Every id is read-only; unknown ids are refused at the
@@ -12,7 +14,6 @@ import (
 const (
 	RPCTimeline   = "lcxiM"  // list items by capture time (UI: timeline load/scroll, photo view)
 	RPCUploadList = "EzkLib" // list by upload date; only the fixed payload below
-	RPCBulkInfo   = "EWgK9e" // bulk file name/size per public clients; payload shape not found, unused
 	RPCDetails    = "fDcn4b" // item details (UI: info panel / photo view)
 	RPCItemInfo   = "VrseUb" // item info with download URLs (UI: photo view)
 	RPCAlbums     = "Z5xsfc" // list albums (UI: Albums page)
@@ -36,20 +37,32 @@ func (e *ErrNotAllowed) Error() string {
 // safe with one specific shape.
 func checkAllowed(rpc string, data any) error {
 	switch rpc {
-	case RPCTimeline, RPCBulkInfo, RPCDetails, RPCAlbums, RPCAlbumItems:
+	case RPCTimeline, RPCDetails, RPCAlbums, RPCAlbumItems:
 		return nil
 	case RPCItemInfo:
-		// the two shapes the page sends: [key,null,null,1] (library) and
+		// exactly the two shapes the page sends: [key,null,null,1] (library) and
 		// [key,albumKey,null,1,null,null,null,[1]] (inside an album)
 		var got []any
 		if err := roundTrip(data, &got); err != nil || (len(got) != 4 && len(got) != 8) {
-			return &ErrNotAllowed{rpc, "payload must be [key,null|albumKey,null,1(,null,null,null,[1])]"}
+			return &ErrNotAllowed{rpc, "payload must be [key,null,null,1] or [key,albumKey,null,1,null,null,null,[1]]"}
 		}
 		if k, ok := got[0].(string); !ok || !mediaKeyRE.MatchString(k) {
 			return &ErrNotAllowed{rpc, "payload[0] must be a media key"}
 		}
-		if a, ok := got[1].(string); got[1] != nil && (!ok || !mediaKeyRE.MatchString(a)) {
-			return &ErrNotAllowed{rpc, "payload[1] must be null or an album key"}
+		if got[2] != nil || !reflect.DeepEqual(got[3], 1.0) {
+			return &ErrNotAllowed{rpc, "payload[2] must be null and payload[3] 1"}
+		}
+		if len(got) == 4 {
+			if got[1] != nil {
+				return &ErrNotAllowed{rpc, "payload[1] must be null in the library shape"}
+			}
+			return nil
+		}
+		if a, ok := got[1].(string); !ok || !mediaKeyRE.MatchString(a) {
+			return &ErrNotAllowed{rpc, "payload[1] must be an album key in the album shape"}
+		}
+		if got[4] != nil || got[5] != nil || got[6] != nil || !reflect.DeepEqual(got[7], []any{1.0}) {
+			return &ErrNotAllowed{rpc, "payload[4..7] must be null,null,null,[1]"}
 		}
 		return nil
 	case RPCUploadList:
@@ -83,4 +96,51 @@ func roundTrip(in any, out any) error {
 		return err
 	}
 	return json.Unmarshal(b, out)
+}
+
+var batchexecutePathRE = regexp.MustCompile(`^/_/[A-Za-z0-9]+/data/batchexecute\?`)
+
+// CheckRequest is the last gate before a request leaves the process: the path must be
+// a same-origin batchexecute URL, and every call of the form body must be on the
+// allowlist with an allowed payload, with rpcids matching the calls.
+func CheckRequest(urlPath, body string) error {
+	if !batchexecutePathRE.MatchString(urlPath) {
+		return &ErrNotAllowed{"", "path must be /_/<App>/data/batchexecute?..."}
+	}
+	u, err := url.Parse(urlPath)
+	if err != nil || u.Host != "" || u.Scheme != "" {
+		return &ErrNotAllowed{"", "request must stay same-origin"}
+	}
+	form, err := url.ParseQuery(strings.TrimSuffix(body, "&"))
+	if err != nil {
+		return &ErrNotAllowed{"", "unreadable form body"}
+	}
+	var freq [][][]any
+	if err := json.Unmarshal([]byte(form.Get("f.req")), &freq); err != nil || len(freq) != 1 || len(freq[0]) == 0 {
+		return &ErrNotAllowed{"", "f.req must be [[call,...]]"}
+	}
+	want := map[string]bool{}
+	for _, c := range freq[0] {
+		if len(c) < 2 {
+			return &ErrNotAllowed{"", "malformed call"}
+		}
+		rpc, _ := c[0].(string)
+		raw, _ := c[1].(string)
+		var data any
+		if err := json.Unmarshal([]byte(raw), &data); err != nil {
+			return &ErrNotAllowed{rpc, "payload is not JSON"}
+		}
+		if err := checkAllowed(rpc, data); err != nil {
+			return err
+		}
+		want[rpc] = true
+	}
+	got := map[string]bool{}
+	for _, id := range strings.Split(u.Query().Get("rpcids"), ",") {
+		got[id] = true
+	}
+	if !reflect.DeepEqual(want, got) {
+		return &ErrNotAllowed{"", "rpcids do not match the calls"}
+	}
+	return nil
 }

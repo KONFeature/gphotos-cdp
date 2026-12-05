@@ -278,13 +278,13 @@ func TestListPageFiltersByWallClockAndStops(t *testing.T) {
 
 	// unbounded walk continues with cursor = last ts - 1 and the page id
 	items, next, done, err = c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{})
-	if err != nil || len(items) != 4 || done || next.PageID != "next-page" || next.BeforeMs != d(19)-1 {
+	if err != nil || len(items) != 4 || done || next.PageID != "next-page" || next.BeforeMs != d(19) {
 		t.Fatalf("unbounded: %d items done=%v next=%+v err=%v", len(items), done, next, err)
 	}
 	if _, _, _, err = c.ListPage(context.Background(), next, time.Time{}, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ft.requests[len(ft.requests)-1], fmt.Sprintf(`"[\"next-page\",%d,500,null,1,1]"`, d(19)-1)) {
+	if !strings.Contains(ft.requests[len(ft.requests)-1], fmt.Sprintf(`"[\"next-page\",%d,500,null,1,1]"`, d(19))) {
 		t.Errorf("continuation payload: %s", ft.requests[len(ft.requests)-1])
 	}
 	if ft.sessions != 1 {
@@ -487,5 +487,174 @@ func TestListSourceSelectsLibraryOrArchivedToo(t *testing.T) {
 	c.ListSource = 3
 	if _, _, _, err := c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{}); err != nil || got != "[null,null,500,null,1,3]" {
 		t.Fatalf("with archived %s %v", got, err)
+	}
+}
+
+func TestNewDefaults(t *testing.T) {
+	c := New(&fakeTransport{})
+	if c.MinInterval != 500*time.Millisecond || c.BatchSize != 50 || c.PageSize != 500 || c.ListSource != 1 {
+		t.Errorf("defaults changed: %+v", c)
+	}
+}
+
+func TestEmptyPageWithANextPageIsNotTheEnd(t *testing.T) {
+	c, _ := newClient(t, func(rpc string, calls []callIn) string {
+		return wrap(t, rpc, []string{"generic"}, []any{timeline(nil, "more", 1700000000000)})
+	})
+	items, next, done, err := c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{})
+	if err != nil || len(items) != 0 || done || next.PageID != "more" || next.BeforeMs != 1700000000000 {
+		t.Fatalf("%v %v %v %+v", items, done, err, next)
+	}
+	c2, _ := newClient(t, func(rpc string, calls []callIn) string {
+		return wrap(t, rpc, []string{"generic"}, []any{timeline(nil, "", 0)})
+	})
+	if _, _, done, err := c2.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{}); err != nil || !done {
+		t.Fatalf("done=%v %v", done, err)
+	}
+}
+
+func TestBulkInfoRPCIsNotAllowedAnymore(t *testing.T) {
+	if err := checkAllowed("EWgK9e", []any{"x"}); err == nil {
+		t.Error("EWgK9e must be refused")
+	}
+}
+
+func TestVrseUbOnlyTheTwoPageShapes(t *testing.T) {
+	k, a := "AF1QipTESTscoped", "AF1QipTESTalbum1"
+	ok := []any{
+		[]any{k, nil, nil, 1},
+		[]any{k, a, nil, 1, nil, nil, nil, []any{1}},
+	}
+	for _, p := range ok {
+		if err := checkAllowed(RPCItemInfo, p); err != nil {
+			t.Errorf("%v: %v", p, err)
+		}
+	}
+	bad := []any{
+		[]any{k, a, nil, 1},                            // album in the short shape
+		[]any{k, nil, nil, 1, nil, nil, nil, []any{1}}, // no album in the long shape
+		[]any{k, a, nil, 2, nil, nil, nil, []any{1}},   // wrong flag
+		[]any{k, a, nil, 1, nil, nil, nil, []any{2}},   // wrong tail
+		[]any{k, a, "x", 1, nil, nil, nil, []any{1}},   // third slot used
+		[]any{k, a, nil, 1, nil, 5, nil, []any{1}},     // junk in the nulls
+		[]any{k, nil, "x", 1},
+		[]any{k, nil, nil, 2},
+	}
+	for _, p := range bad {
+		if err := checkAllowed(RPCItemInfo, p); err == nil {
+			t.Errorf("%v allowed", p)
+		}
+	}
+}
+
+func TestCheckRequestGate(t *testing.T) {
+	s := Session{PathPrefix: "/_/PhotosUi/", SourcePath: "/", FSID: "s", BL: "b", At: "a"}
+	path, body, err := BuildRequest(s, []Call{{RPC: RPCTimeline, Data: []any{nil, nil, 500, nil, 1, 1}, ID: "generic"}}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckRequest(path, body); err != nil {
+		t.Fatal(err)
+	}
+	for name, p := range map[string]string{
+		"other path":        "/_/PhotosUi/data/other?rpcids=lcxiM",
+		"absolute url":      "https://evil.test/_/PhotosUi/data/batchexecute?rpcids=lcxiM",
+		"protocol-relative": "//evil.test/_/PhotosUi/data/batchexecute?rpcids=lcxiM",
+		"no leading /_/":    "/PhotosUi/data/batchexecute?rpcids=lcxiM",
+	} {
+		if err := CheckRequest(p, body); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if err := CheckRequest(path+"&x=1", strings.Replace(body, "lcxiM", "zy0IHe", 1)); err == nil {
+		t.Error("a mutating rpc id passed the gate")
+	}
+	if err := CheckRequest(strings.Replace(path, "rpcids=lcxiM", "rpcids=fDcn4b", 1), body); err == nil {
+		t.Error("rpcids not matching the calls accepted")
+	}
+	if err := CheckRequest(path, "f.req=garbage&"); err == nil {
+		t.Error("garbage body accepted")
+	}
+}
+
+type checkingTransport struct {
+	*fakeTransport
+	pageErr error
+	checks  int
+}
+
+func (c *checkingTransport) CheckPage(context.Context) error { c.checks++; return c.pageErr }
+
+func TestHTTP400ReadsTheSessionOnceThenStops(t *testing.T) {
+	ft := &fakeTransport{t: t, status: 400, handler: func(string, []callIn) string { return "" }}
+	c := New(ft)
+	c.MinInterval = 0
+	_, _, _, err := c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{})
+	if !errors.Is(err, ErrSessionRejected) {
+		t.Fatalf("got %v", err)
+	}
+	if ft.sessions != 2 || len(ft.requests) != 2 {
+		t.Errorf("sessions=%d requests=%d: want exactly one re-read and one retry", ft.sessions, len(ft.requests))
+	}
+}
+
+func TestHTTP400ThenOKRecovers(t *testing.T) {
+	n := 0
+	ft := &fakeTransport{t: t}
+	ft.handler = func(rpc string, calls []callIn) string {
+		return wrap(t, rpc, []string{"generic"}, []any{timeline([][]any{listRow("AF1QipTESTok1", 1700000000000, 0, nil)}, "", 0)})
+	}
+	c := New(&flakyTransport{fakeTransport: ft, failFirst: 1, n: &n})
+	c.MinInterval = 0
+	items, _, _, err := c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{})
+	if err != nil || len(items) != 1 || ft.sessions != 2 {
+		t.Fatalf("%v %v sessions=%d", items, err, ft.sessions)
+	}
+}
+
+type flakyTransport struct {
+	*fakeTransport
+	failFirst int
+	n         *int
+}
+
+func (f *flakyTransport) Post(ctx context.Context, p, b string) (int, string, error) {
+	*f.n++
+	if *f.n <= f.failFirst {
+		return 400, "", nil
+	}
+	return f.fakeTransport.Post(ctx, p, b)
+}
+
+func TestUnreadableResponseIsCheckedAgainstTheTabFirst(t *testing.T) {
+	for name, want := range map[string]error{
+		"signed out": ErrSignedOut,
+		"blocked":    &ErrBlocked{Reason: "captcha"},
+	} {
+		ft := &fakeTransport{t: t}
+		ft.handler = func(string, []callIn) string { return "<html>not batchexecute</html>" }
+		ct := &checkingTransport{fakeTransport: ft, pageErr: want}
+		c := New(ct)
+		c.MinInterval = 0
+		_, _, _, err := c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{})
+		var b *ErrBlocked
+		if !errors.Is(err, ErrSignedOut) && !errors.As(err, &b) {
+			t.Errorf("%s: got %v", name, err)
+		}
+		var se *SchemaError
+		if errors.As(err, &se) {
+			t.Errorf("%s: a stop page was reported as schema drift", name)
+		}
+	}
+	// healthy page: it is a schema error (after one retry with a fresh session)
+	ft := &fakeTransport{t: t}
+	ft.handler = func(string, []callIn) string { return "<html>x</html>" }
+	ct := &checkingTransport{fakeTransport: ft}
+	c := New(ct)
+	c.MinInterval = 0
+	_, _, _, err := c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{})
+	var se *SchemaError
+	if !errors.As(err, &se) || ft.sessions != 2 {
+		t.Errorf("got %v sessions=%d", err, ft.sessions)
 	}
 }

@@ -86,7 +86,11 @@ func BuildRequest(s Session, calls []Call, reqID int) (urlPath, body string, err
 	form := url.Values{}
 	form.Set("f.req", string(freq))
 	form.Set("at", s.At)
-	return urlPath, form.Encode() + "&", nil
+	body = form.Encode() + "&"
+	if err := CheckRequest(urlPath, body); err != nil {
+		return "", "", err
+	}
+	return urlPath, body, nil
 }
 
 // ParseResponse extracts the wrb.fr entries of a batchexecute response. Like the public
