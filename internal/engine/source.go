@@ -18,10 +18,6 @@ type Item struct {
 	// DedupKey is stable across library and album listings: it is how an album
 	// item is joined to its library item.
 	DedupKey string
-	// BaseURL is the listing's thumbnail base URL; "=s0-d-I?authuser=0" appended
-	// to it is the download of a photo (used for album-only items, whose item
-	// info the server refuses).
-	BaseURL string
 	// Album is set on an album item that is not in the library: Key is then
 	// album-scoped and lookups must be made in the context of this album.
 	Album string

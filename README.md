@@ -36,7 +36,11 @@ back to the per-item `dom` engine for the whole run if the api cannot be used.
   the dom engine); the run stops after `-maxfailures` consecutive failures.
   `-n`, `-from`, `-to` (both inclusive) and `-album` work. `-album` lists the whole
   library first: album item keys are album-scoped and are joined to library ids by
-  their dedup key.
+  their dedup key. Items of a shared album that are not in your library (other
+  people's photos) cannot be fetched by the api engine: videos are saved under their
+  album-scoped key, photos are logged and counted (`album_unfetchable` in the
+  summary), not recorded in `.failed`; use `-engine dom -album` for those photos.
+  Archived items are skipped like the stock tool does unless `-archived` is given.
 - `-list` and `-albums` print JSON lines (items / albums) and download nothing. Items
   carry `dedup_key`; `-list -album KEY -resolve` also lists the library (slow) and adds
   `library_id` to the album items found in it.

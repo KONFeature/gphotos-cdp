@@ -76,7 +76,7 @@ func decodeCursor(s string) (gpweb.Cursor, error) {
 
 func convertItem(g gpweb.Item) engine.Item {
 	it := engine.Item{
-		Key: g.Key, DedupKey: g.DedupKey, BaseURL: g.BaseURL,
+		Key: g.Key, DedupKey: g.DedupKey,
 		CaptureMs: g.CaptureMs, TZOffsetMs: g.TZOffsetMs, HasTZOffset: true, UploadMs: g.UploadMs,
 		Width: g.Width, Height: g.Height,
 		IsVideo: g.IsVideo, DurationMs: g.DurationMs, Favourite: g.Favourite,
@@ -136,9 +136,9 @@ func (s *Source) Details(ctx context.Context, keys []string) (map[string]engine.
 func (s *Source) DownloadTargets(ctx context.Context, items []engine.Item) (map[string][]engine.Target, error) {
 	// One lookup per context: the library, and each album for album-only items.
 	// Videos are looked up too: only the archived flag is wanted from them. Not
-	// for album-only items (other people's photos in a shared album): VrseUb
-	// refuses their album-scoped keys (code 5, the page gets it too). Their
-	// photos are downloaded from the listing's base URL, their videos with pLFTfd.
+	// for album-only items (other people's items in a shared album): VrseUb
+	// refuses their album-scoped keys (code 5, the page gets it too); their
+	// videos are fetched with pLFTfd. The engine does not ask for their photos.
 	photoKeys := map[string][]string{}
 	for _, it := range items {
 		if it.Album != "" {
@@ -166,11 +166,7 @@ func (s *Source) DownloadTargets(ctx context.Context, items []engine.Item) (map[
 	for _, it := range items {
 		key := it.Key
 		if it.Album != "" && !it.IsVideo {
-			if it.BaseURL == "" {
-				return nil, fmt.Errorf("no base URL for album item %s", key)
-			}
-			out[key] = []engine.Target{{URL: it.BaseURL + "=s0-d-I?authuser=0", FileName: it.FileName}}
-			continue
+			return nil, fmt.Errorf("album-only photo %s cannot be fetched through the api", key)
 		}
 		in, ok := infos[key]
 		if !ok && it.Album == "" {

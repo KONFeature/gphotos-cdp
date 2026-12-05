@@ -73,16 +73,17 @@ type Config struct {
 
 // Summary is the outcome of a run.
 type Summary struct {
-	Listed          int // items in range
-	New             int // of which not on disk yet (capped by Limit)
-	Downloaded      int
-	Skipped         int // already on disk
-	Failed          int
-	SkippedArchived int // archived items left alone (see Config.IncludeArchived)
-	AlbumOnly       int // album items not in the library, saved under their album-scoped key
-	Bytes           int64
-	Wall            time.Duration
-	ListingDone     bool // the listing finished without error (downloads may still have failed)
+	Listed           int // items in range
+	New              int // of which not on disk yet (capped by Limit)
+	Downloaded       int
+	Skipped          int // already on disk
+	Failed           int
+	SkippedArchived  int // archived items left alone (see Config.IncludeArchived)
+	AlbumOnly        int // album videos not in the library, saved under their album-scoped key
+	AlbumUnfetchable int // album photos not in the library: only the dom engine can fetch them
+	Bytes            int64
+	Wall             time.Duration
+	ListingDone      bool // the listing finished without error (downloads may still have failed)
 }
 
 // Run lists, diffs and downloads. Item errors are recorded in .failed and
@@ -116,7 +117,7 @@ func Run(ctx context.Context, cfg Config) (sum Summary, err error) {
 		sum = e.summary()
 		sum.Wall = time.Since(e.start)
 		e.log.Info().Int("listed", sum.Listed).Int("new", sum.New).Int("downloaded", sum.Downloaded).
-			Int("skipped", sum.Skipped).Int("skipped_archived", sum.SkippedArchived).Int("failed", sum.Failed).Int64("bytes", sum.Bytes).
+			Int("skipped", sum.Skipped).Int("skipped_archived", sum.SkippedArchived).Int("album_unfetchable", sum.AlbumUnfetchable).Int("failed", sum.Failed).Int64("bytes", sum.Bytes).
 			Dur("wall", sum.Wall.Round(time.Millisecond)).Msg("summary")
 	}()
 	return sum, e.run(ctx)
@@ -134,6 +135,7 @@ type engine struct {
 	downloaded, failed        atomic.Int64
 	albumOnly                 atomic.Int64
 	skippedArchived           atomic.Int64
+	albumUnfetchable          atomic.Int64
 	bytes                     atomic.Int64
 	listingDone               atomic.Bool
 	dlStart                   atomic.Int64 // unix nano when the download phase began
@@ -144,7 +146,7 @@ type engine struct {
 func (e *engine) summary() Summary {
 	return Summary{
 		Listed: int(e.listed.Load()), New: int(e.newItems.Load()), Downloaded: int(e.downloaded.Load()),
-		Skipped: int(e.skipped.Load()), Failed: int(e.failed.Load()), AlbumOnly: int(e.albumOnly.Load()), SkippedArchived: int(e.skippedArchived.Load()),
+		Skipped: int(e.skipped.Load()), Failed: int(e.failed.Load()), AlbumOnly: int(e.albumOnly.Load()), SkippedArchived: int(e.skippedArchived.Load()), AlbumUnfetchable: int(e.albumUnfetchable.Load()),
 		Bytes: e.bytes.Load(), ListingDone: e.listingDone.Load(),
 	}
 }
@@ -275,6 +277,15 @@ func (e *engine) listAlbum(ctx context.Context, local map[string]struct{}, enoug
 				// does, and resolved in the context of the album.
 				lib = ai
 				lib.Album = e.cfg.Album
+				if !lib.IsVideo {
+					// The server refuses the item info of these photos (the page
+					// gets the same error) and their base URL answers 403: only the
+					// dom engine can fetch them. Not an item failure: it would
+					// fail on every run.
+					e.albumUnfetchable.Add(1)
+					e.log.Info().Str("id", lib.Key).Msg("album photo that is not in the library cannot be fetched by the api engine, use -engine dom -album for it")
+					continue
+				}
 				e.albumOnly.Add(1)
 			}
 			if _, dup := taken[lib.Key]; dup {
@@ -291,7 +302,7 @@ func (e *engine) listAlbum(ctx context.Context, local map[string]struct{}, enoug
 		return nil, err
 	}
 	if n := e.albumOnly.Load(); n > 0 {
-		e.log.Info().Int64("album_only", n).Msg("album items that are not in the library are saved under their album-scoped key")
+		e.log.Info().Int64("album_only", n).Msg("album videos that are not in the library are saved under their album-scoped key")
 	}
 	if e.cfg.Limit == 0 {
 		missing = nil
