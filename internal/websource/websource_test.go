@@ -23,6 +23,8 @@ type fakeTransport struct {
 	videoReq      int
 	timeline      []any // payload of lcxiM
 	vrseuPayloads []string
+	albums        []any // rows of Z5xsfc
+	refuseShare   bool  // VrseUb in the share shape answers with an error code
 }
 
 func (f *fakeTransport) Session(context.Context) (gpweb.Session, error) {
@@ -53,11 +55,26 @@ func (f *fakeTransport) Post(_ context.Context, _, body string) (int, string, er
 			d[0], d[1], d[2], d[3], d[4], d[5] = k[0], "cap", "IMG_"+k[0]+".jpg", 1.7e12, 3.6e6, 100.0
 			d[23] = []any{"Make", "Model"}
 			payload = []any{d}
+		case gpweb.RPCAlbums:
+			payload = []any{f.albums, nil}
 		case gpweb.RPCItemInfo:
 			var k []any
 			_ = json.Unmarshal([]byte(data), &k)
 			f.vrseuPayloads = append(f.vrseuPayloads, data)
 			key := k[0].(string)
+			if len(k) == 8 && k[2] != nil { // the share-link shape of a shared album
+				if f.refuseShare {
+					entries = append(entries, []any{"wrb.fr", rpc, nil, nil, nil, []any{5.0}, id})
+					continue
+				}
+				u := "https://lh3.googleusercontent.com/pw/" + key + "=s0-d-ip"
+				if strings.Contains(key, "ZIP") {
+					u = "https://video-downloads.googleusercontent.com/" + key
+				}
+				inner, _ := json.Marshal([]any{[]any{key, []any{"thumb"}}, u})
+				entries = append(entries, []any{"wrb.fr", rpc, string(inner), nil, nil, nil, id})
+				continue
+			}
 			thumb := []any{"https://photos.example/" + key, 1.0, 1.0, nil, nil}
 			if strings.Contains(key, "EDITED") {
 				thumb[4] = []any{[]any{1.0, 1.0}}
@@ -272,5 +289,85 @@ func TestSecondHTTP400IsAnItemFailureForDetailsAndRunLevelForTheListing(t *testi
 	}
 	if _, err = s.Albums(context.Background()); !errors.Is(err, gperr.ErrBlocked) {
 		t.Errorf("albums: want ErrBlocked, got %v", err)
+	}
+}
+
+func shareAlbumRow(key, shareKey string) []any {
+	blk := []any{nil, "T", []any{1.0}, 3.0, true, shareKey}
+	return []any{key, []any{"cover"}, nil, nil, nil, nil, []any{[]any{1.0}}, nil, map[string]any{"72930366": blk}}
+}
+
+func TestAlbumOnlyPhotoIsResolvedWithTheShareLinkShape(t *testing.T) {
+	f := &fakeTransport{albums: []any{shareAlbumRow("AF1QipTESTalbum1", "ShareKeyTEST0123456789")}}
+	s := newSource(f)
+	items := []engine.Item{
+		{Key: "AF1QipTESTplain01", FileName: "a.jpg", Album: "AF1QipTESTalbum1"},
+		{Key: "AF1QipTESTheic001", FileName: "b.HEIC", Album: "AF1QipTESTalbum1"},
+		{Key: "AF1QipTESTZIPlive", FileName: "c.HEIC", Album: "AF1QipTESTalbum1"},
+	}
+	got, err := s.DownloadTargets(context.Background(), items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, heic, zipped := got["AF1QipTESTplain01"][0], got["AF1QipTESTheic001"][0], got["AF1QipTESTZIPlive"][0]
+	if plain.URL != "https://lh3.googleusercontent.com/pw/AF1QipTESTplain01=s0-d-ip?authuser=0" || plain.Loose || plain.IsArchive {
+		t.Errorf("plain jpeg: %+v", plain)
+	}
+	if !heic.Loose || heic.IsArchive || !strings.HasSuffix(heic.URL, "authuser=0") {
+		t.Errorf("converted original: %+v", heic)
+	}
+	if !zipped.IsArchive || !strings.HasPrefix(zipped.URL, "https://video-downloads.googleusercontent.com/") || !strings.HasSuffix(zipped.URL, "?authuser=0") {
+		t.Errorf("motion photo: %+v", zipped)
+	}
+	for _, p := range f.vrseuPayloads {
+		if !strings.Contains(p, `null,"ShareKeyTEST0123456789",null,"AF1QipTESTalbum1",null,null,[1]]`) {
+			t.Errorf("not the share shape: %s", p)
+		}
+	}
+	// the album list is read once for any number of lookups
+	if _, err := s.DownloadTargets(context.Background(), items[:1]); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, r := range f.rpcs {
+		if r == gpweb.RPCAlbums {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("album list read %d times", n)
+	}
+}
+
+func TestAlbumOnlyPhotoWithoutShareKeyOrRefusedIsUnfetchable(t *testing.T) {
+	noKey := newSource(&fakeTransport{albums: []any{shareAlbumRow("AF1QipTESTother01", "ShareKeyTEST0123456789")}})
+	_, err := noKey.DownloadTargets(context.Background(), []engine.Item{{Key: "AF1QipTESTplain01", FileName: "a.jpg", Album: "AF1QipTESTalbum1"}})
+	if !errors.Is(err, engine.ErrAlbumPhotoUnfetchable) {
+		t.Errorf("album without a share key: %v", err)
+	}
+	refused := newSource(&fakeTransport{albums: []any{shareAlbumRow("AF1QipTESTalbum1", "ShareKeyTEST0123456789")}, refuseShare: true})
+	_, err = refused.DownloadTargets(context.Background(), []engine.Item{{Key: "AF1QipTESTplain01", FileName: "a.jpg", Album: "AF1QipTESTalbum1"}})
+	if !errors.Is(err, engine.ErrAlbumPhotoUnfetchable) {
+		t.Errorf("refused lookup: %v", err)
+	}
+	// a blocked or signed-out session is not "unfetchable": it stops the run
+	blocked := newSource(&fakeTransport{status: 429})
+	_, err = blocked.DownloadTargets(context.Background(), []engine.Item{{Key: "AF1QipTESTplain01", FileName: "a.jpg", Album: "AF1QipTESTalbum1"}})
+	if !errors.Is(err, gperr.ErrBlocked) || errors.Is(err, engine.ErrAlbumPhotoUnfetchable) {
+		t.Errorf("429: %v", err)
+	}
+}
+
+func TestShareTargetHelpers(t *testing.T) {
+	if got := withAuthUser("https://lh3.googleusercontent.com/pw/x=s0-d-ip"); got != "https://lh3.googleusercontent.com/pw/x=s0-d-ip?authuser=0" {
+		t.Errorf("%s", got)
+	}
+	if got := withAuthUser("https://h/p?authuser=1"); got != "https://h/p?authuser=1" {
+		t.Errorf("%s", got)
+	}
+	for in, want := range map[string]string{"a.JPG": ".JPG", "noext": "", "a.b.heic": ".heic"} {
+		if got := fileExt(in); got != want {
+			t.Errorf("%s: %q", in, got)
+		}
 	}
 }

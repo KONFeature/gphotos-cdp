@@ -41,9 +41,12 @@ back to the per-item `dom` engine for the whole run if the api cannot be used.
   widened by 14 h on each side to cover every time zone, and filtered exactly afterwards. `-album` lists the whole
   library first: album item keys are album-scoped and are joined to library ids by
   their dedup key. Items of a shared album that are not in your library (other
-  people's photos) cannot be fetched by the api engine: videos are saved under their
-  album-scoped key, photos are logged and counted (`album_unfetchable` in the
-  summary), not recorded in `.failed`; use `-engine dom -album` for those photos.
+  people's photos and videos) are saved under their album-scoped key. Photos are
+  resolved like the page does when a shared album is opened through its share link
+  (the album's share key comes from the album list); a motion photo comes as a zip of
+  a still and a video, which is extracted into the item's folder. If an album-only
+  photo cannot be resolved (no share key, or the server refuses) it fails like any
+  other item and is also counted as `album_unfetchable` in the summary.
   Archived items are skipped like the stock tool does unless `-archived` is given.
 - `-list` and `-albums` print JSON lines (items / albums) and download nothing. Items
   carry `dedup_key`; `-list -album KEY -resolve` also lists the library (slow) and adds

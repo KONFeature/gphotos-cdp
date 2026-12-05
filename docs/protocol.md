@@ -84,7 +84,7 @@ during the named read-only UI action.
 |---|---|---|---|
 | `lcxiM` | List items by capture time, newest first | `[pageId\|null, cursorMs\|null, 500, null, 1, 1]` | The page sends it when a photo is opened (`[null,<ms>,50,null,1,1,<ms>,null,null,1]`); public clients name it the library listing |
 | `fDcn4b` | Item details (file name, size, camera, caption) | `[key]` | Page sends it on photo open / info panel |
-| `VrseUb` | Item info: download URLs, edit state, archived | exactly `[key, null, null, 1]` or, inside an album, `[key, albumKey, null, 1, null, null, null, [1]]` | Page sends it on photo open (the album shape when the photo is opened from an album) |
+| `VrseUb` | Item info: download URLs, edit state, archived | exactly `[key, null, null, 1]`, or inside an album `[key, albumKey, null, 1, null, null, null, [1]]`, or for a shared album opened through its link `[key, null, shareKey, null, albumKey, null, null, [1]]` | Page sends it on photo open (the shape depends on the view: `/photo/`, `/album/<key>/photo/` or `/share/<albumKey>/photo/<key>?key=<shareKey>`) |
 | `Z5xsfc` | List albums (own and shared by link) | `[pageId\|null,null,null,null,1,null,null,100,[2],5]` | Page sends it on the Albums page |
 | `snAcKc` | Album items, paged | `[albumKey, pageId\|null, null, null]` | Page sends it when an album is opened |
 | `pLFTfd` | Download URL of a video | exactly `[["<key>"]]` | The page sends it on every video Download click (the stock engine already causes it); returns only a URL |
@@ -190,5 +190,19 @@ them, and keep a canary (first listing page and one `VrseUb`/`fDcn4b` parse) at 
 
 - EWgK9e is unusable; file names come from `fDcn4b` (about 20 ms per item batched).
 - No server-side "changes since" call was found; incremental listing is a cursor walk with a stop bound.
-- Motion photos, partner-shared albums, archived-only and trashed listings are not covered.
+- Partner-shared albums, archived-only and trashed listings are not covered.
 - Geo scaling and details GPS paths are unverified against the UI.
+
+## Photos of shared albums that are not in the library
+
+Observed in December 2026 on a shared album opened through the page's own UI path (album tile, then photo):
+
+- The page's URL is `/share/<albumKey>/photo/<key>?key=<shareKey>` (`/album/<albumKey>` is a 404 for these). On open it sends
+  `fDcn4b`, `snAcKc` `[albumKey, null, null, shareKey, N]`, `VMNXxc` `[[key],[albumKey],shareKey]` and
+  `VrseUb` `[key, null, shareKey, null, albumKey, null, null, [1]]`. The library and album shapes of `VrseUb` are
+  refused for these keys (code 5).
+- Download (Shift+D, or the menu item): no further RPC; the page downloads `VrseUb[1]` plus `?authuser=0`.
+  A plain photo: `lh3.googleusercontent.com/pw/<token>=s0-d-ip`, announced with the original name. A motion photo:
+  `video-downloads.googleusercontent.com/<token>`, announced as `Photos.zip` with a still (.jpg) and a video
+  (.mov), the zip entries dated at the capture instant.
+- The share key is `Z5xsfc` album row `[11]{72930366}[5]` (`gpweb.Album.AuthKey`).

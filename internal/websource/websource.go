@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spraot/gphotos-cdp/internal/engine"
@@ -18,6 +20,9 @@ import (
 // Source adapts a gpweb.Client.
 type Source struct {
 	C *gpweb.Client
+
+	mu     sync.Mutex
+	shares map[string]string // album key -> share key, filled from the album list on first need
 }
 
 var _ engine.Source = (*Source)(nil)
@@ -138,32 +143,48 @@ func (s *Source) Details(ctx context.Context, keys []string) (map[string]engine.
 	return out, nil
 }
 
-// DownloadTargets implements engine.Source. Photos are resolved with one
-// batched VrseUb lookup; a video's URL is asked for (pLFTfd, one key per call)
-// by the worker right before its download, through Target.Resolve.
+// DownloadTargets implements engine.Source. Library photos are resolved with one
+// batched VrseUb lookup; a video's URL is asked for (pLFTfd, one key per call) by
+// the worker right before its download, through Target.Resolve. Photos of a shared
+// album that are not in the library (album-scoped keys) are resolved with the
+// share-link shape of VrseUb, which is what the page's own Download uses: the library
+// and album shapes are refused for them.
 func (s *Source) DownloadTargets(ctx context.Context, items []engine.Item) (map[string][]engine.Target, error) {
-	// One lookup per context: the library, and each album for album-only items.
-	// Videos are looked up too: only the archived flag is wanted from them. Not
-	// for album-only items (other people's items in a shared album): VrseUb
-	// refuses their album-scoped keys (code 5, the page gets it too); their
-	// videos are fetched with pLFTfd. The engine does not ask for their photos.
-	photoKeys := map[string][]string{}
+	// One lookup per context: the library, and each album for album-only photos.
+	// Library videos are looked up too: only the archived flag is wanted from them.
+	// Album-only videos are fetched with pLFTfd.
+	libKeys := []string{}
+	shareKeys := map[string][]string{}
 	for _, it := range items {
-		if it.Album != "" {
-			continue
+		switch {
+		case it.Album == "":
+			libKeys = append(libKeys, it.Key)
+		case !it.IsVideo:
+			shareKeys[it.Album] = append(shareKeys[it.Album], it.Key)
 		}
-		photoKeys[it.Album] = append(photoKeys[it.Album], it.Key)
 	}
 	infos := map[string]gpweb.Info{}
-	for album, keys := range photoKeys {
-		var m map[string]gpweb.Info
-		var err error
-		if album == "" {
-			m, err = s.C.ItemInfo(ctx, keys)
-		} else {
-			m, err = s.C.ItemInfoInAlbum(ctx, album, keys)
-		}
+	if len(libKeys) > 0 {
+		m, err := s.C.ItemInfo(ctx, libKeys)
 		if err != nil {
+			return nil, mapErr(err, false)
+		}
+		for k, in := range m {
+			infos[k] = in
+		}
+	}
+	for album, keys := range shareKeys {
+		share, err := s.shareKey(ctx, album)
+		if err != nil {
+			return nil, err
+		}
+		m, err := s.C.ItemInfoInShare(ctx, album, share, keys)
+		if err != nil {
+			var rpcErr *gpweb.ErrRPC
+			if errors.As(err, &rpcErr) {
+				// the server refused the lookup: the same answer on every run
+				return nil, fmt.Errorf("%w: %v", engine.ErrAlbumPhotoUnfetchable, err)
+			}
 			return nil, mapErr(err, false)
 		}
 		for k, in := range m {
@@ -174,7 +195,12 @@ func (s *Source) DownloadTargets(ctx context.Context, items []engine.Item) (map[
 	for _, it := range items {
 		key := it.Key
 		if it.Album != "" && !it.IsVideo {
-			return nil, fmt.Errorf("album-only photo %s cannot be fetched through the api", key)
+			in, ok := infos[key]
+			if !ok {
+				return nil, fmt.Errorf("no item info for album photo %s", key)
+			}
+			out[key] = []engine.Target{shareTarget(it, in)}
+			continue
 		}
 		in, ok := infos[key]
 		if !ok && it.Album == "" {
@@ -203,6 +229,80 @@ func (s *Source) DownloadTargets(ctx context.Context, items []engine.Item) (map[
 		}
 	}
 	return out, nil
+}
+
+// archiveHost serves the zips of motion photos (and videos).
+const archiveHost = "video-downloads.googleusercontent.com"
+
+// shareTarget is the download of a photo of a shared album, as the page starts it: the URL
+// of the share-link lookup with authuser=0. A video-downloads URL on a photo is the zip of
+// a motion photo. Google may convert the original (HEIC...), so only a plain jpeg is
+// checked by size and extension.
+func shareTarget(it engine.Item, in gpweb.Info) engine.Target {
+	t := engine.Target{URL: withAuthUser(in.DownloadURL), FileName: it.FileName}
+	if u, err := url.Parse(in.DownloadURL); err == nil && strings.EqualFold(u.Hostname(), archiveHost) {
+		t.IsArchive = true
+		return t
+	}
+	switch strings.ToLower(fileExt(it.FileName)) {
+	case ".jpg", ".jpeg":
+	default:
+		t.Loose = true
+	}
+	return t
+}
+
+func fileExt(name string) string {
+	if i := strings.LastIndex(name, "."); i >= 0 {
+		return name[i:]
+	}
+	return ""
+}
+
+// withAuthUser adds authuser=0 like the page does when it starts the download.
+func withAuthUser(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Query().Has("authuser") {
+		return raw
+	}
+	q := u.Query()
+	q.Set("authuser", "0")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// shareKey returns the share key of an album (the key= of its /share/ link), read from the
+// album list once.
+func (s *Source) shareKey(ctx context.Context, album string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shares == nil {
+		shares := map[string]string{}
+		seen := map[string]bool{}
+		page := ""
+		for range 1000 {
+			albums, next, err := s.C.Albums(ctx, page)
+			if err != nil {
+				return "", mapErr(err, false)
+			}
+			for _, a := range albums {
+				if a.AuthKey != "" {
+					shares[a.Key] = a.AuthKey
+				}
+			}
+			if next == "" || seen[next] {
+				break
+			}
+			seen[next] = true
+			page = next
+		}
+		s.shares = shares
+	}
+	k, ok := s.shares[album]
+	if !ok {
+		return "", fmt.Errorf("%w: the album has no share key in the album list", engine.ErrAlbumPhotoUnfetchable)
+	}
+	return k, nil
 }
 
 // Albums implements engine.Source.
