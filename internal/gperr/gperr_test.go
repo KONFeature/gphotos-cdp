@@ -46,7 +46,7 @@ func TestClassifyPage(t *testing.T) {
 		{"https://x.example/signinchooser", ""},
 		{"https://x.example/signin/challenge/dp", ""},
 		{"https://x.example/ServiceLogin?passive=true", ""},
-		{"https://photos.google.com/", "Verify it's you"},
+		{"https://accounts.google.com/x", "Verify it's you"},
 	}
 	for _, c := range signedOut {
 		if err := ClassifyPage(c.loc, c.title); !errors.Is(err, ErrSignedOut) {
@@ -58,7 +58,8 @@ func TestClassifyPage(t *testing.T) {
 		{"https://www.google.fr/sorry/index", ""},
 		{"https://www.google.com/recaptcha/api2/anchor", ""},
 		{"https://www.recaptcha.net/x", ""},
-		{"https://photos.google.com/", "Our systems have detected unusual traffic"},
+		{"https://accounts.google.com/x", "Our systems have detected unusual traffic"},
+		{"https://www.google.com/sorry/index", "Unusual traffic from your computer network"},
 	}
 	for _, c := range blocked {
 		if err := ClassifyPage(c.loc, c.title); !errors.Is(err, ErrBlocked) {
@@ -67,6 +68,10 @@ func TestClassifyPage(t *testing.T) {
 	}
 	for _, c := range []struct{ loc, title string }{
 		{"https://photos.google.com/", "Google Photos"},
+		// on photos.google.com the title is an album or photo name
+		{"https://photos.google.com/album/AF1QipX", "Unusual traffic"},
+		{"https://photos.google.com/album/AF1QipX", "Verify it was me"},
+		{"https://photos.google.com/photo/AF1QipX", "Verify it's you"},
 		{"https://photos.google.com/photo/AF1QipX", ""},
 		{"https://www.google.com/photos/about/", "Google Photos"},
 		{"", ""},

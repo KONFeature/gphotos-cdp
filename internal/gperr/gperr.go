@@ -31,36 +31,41 @@ var (
 //
 //   - sign-in pages (accounts.google.com: sign-in, account chooser, challenge,
 //     "Verify it's you") give ErrSignedOut;
-//   - Google's block pages (www.google.com/sorry/, recaptcha, "unusual
-//     traffic") give ErrBlocked.
+//   - Google's block pages (www.google.com/sorry/, recaptcha, or a title with
+//     "unusual traffic" on an accounts or sorry page) give ErrBlocked.
 //
+// The title is only read on accounts.google.* and google.*/sorry/ pages.
 // Anything else returns nil.
 func ClassifyPage(location, title string) error {
 	t := strings.ToLower(title)
 	u, err := url.Parse(location)
-	if err == nil && location != "" {
-		host := strings.ToLower(u.Hostname())
-		path := strings.ToLower(u.Path)
-		at := host + u.Path
-		switch {
-		case strings.Contains(host, "recaptcha") || strings.Contains(path, "recaptcha"):
-			return fmt.Errorf("%w (captcha at %s)", ErrBlocked, at)
-		case strings.HasPrefix(host, "www.google.") && strings.HasPrefix(path, "/sorry/"):
-			return fmt.Errorf("%w (sorry page at %s)", ErrBlocked, at)
-		case host == "accounts.google.com" || strings.HasPrefix(host, "accounts.google."),
-			strings.Contains(path, "accountchooser"),
-			strings.Contains(path, "signinchooser"),
-			strings.Contains(path, "servicelogin"),
-			strings.Contains(path, "/signin/"),
-			strings.Contains(path, "/challenge/"):
-			return fmt.Errorf("%w (at %s)", ErrSignedOut, at)
+	if err != nil || location == "" {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	path := strings.ToLower(u.Path)
+	at := host + u.Path
+	onAccounts := host == "accounts.google.com" || strings.HasPrefix(host, "accounts.google.")
+	onSorry := strings.HasPrefix(host, "www.google.") && strings.HasPrefix(path, "/sorry/")
+	// The title is only evidence on Google's own account and block pages: on
+	// photos.google.com it is the name of an album or a photo.
+	if onAccounts || onSorry {
+		if strings.Contains(t, "unusual traffic") {
+			return fmt.Errorf("%w (page title %q at %s)", ErrBlocked, title, at)
 		}
 	}
 	switch {
-	case strings.Contains(t, "unusual traffic"):
-		return fmt.Errorf("%w (page title %q)", ErrBlocked, title)
-	case strings.Contains(t, "verify it"):
-		return fmt.Errorf("%w (page title %q)", ErrSignedOut, title)
+	case strings.Contains(host, "recaptcha") || strings.Contains(path, "recaptcha"):
+		return fmt.Errorf("%w (captcha at %s)", ErrBlocked, at)
+	case onSorry:
+		return fmt.Errorf("%w (sorry page at %s)", ErrBlocked, at)
+	case onAccounts,
+		strings.Contains(path, "accountchooser"),
+		strings.Contains(path, "signinchooser"),
+		strings.Contains(path, "servicelogin"),
+		strings.Contains(path, "/signin/"),
+		strings.Contains(path, "/challenge/"):
+		return fmt.Errorf("%w (at %s)", ErrSignedOut, at)
 	}
 	return nil
 }
