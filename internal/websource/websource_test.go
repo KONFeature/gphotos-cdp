@@ -205,24 +205,27 @@ func TestDownloadTargetsPlainEditedVideo(t *testing.T) {
 	}
 }
 
-func TestAlbumOnlyPhotosAreLookedUpInTheAlbumContext(t *testing.T) {
+func TestAlbumOnlyPhotosAreDownloadedFromTheirBaseURL(t *testing.T) {
 	f := &fakeTransport{}
 	s := newSource(f)
 	items := []engine.Item{
 		{Key: "AF1QipTESTplain", FileName: "a.jpg"},
-		{Key: "AF1QipTESTscoped", FileName: "b.jpg", Album: "AF1QipTESTalbum1"},
+		{Key: "AF1QipTESTscoped", FileName: "b.jpg", Album: "AF1QipTESTalbum1", BaseURL: "https://photos.fife.usercontent.google.com/pw/TOK"},
 	}
 	got, err := s.DownloadTargets(context.Background(), items)
 	if err != nil || len(got["AF1QipTESTplain"]) != 1 || len(got["AF1QipTESTscoped"]) != 1 {
 		t.Fatalf("%+v %v", got, err)
 	}
-	if len(f.rpcs) != 2 {
-		t.Errorf("one VrseUb request per context, got %v", f.rpcs)
+	if u := got["AF1QipTESTscoped"][0].URL; u != "https://photos.fife.usercontent.google.com/pw/TOK=s0-d-I?authuser=0" {
+		t.Errorf("url %s", u)
 	}
 	for _, p := range f.vrseuPayloads {
-		if strings.Contains(p, "AF1QipTESTscoped") && !strings.Contains(p, `"AF1QipTESTalbum1"`) {
-			t.Errorf("album context missing: %s", p)
+		if strings.Contains(p, "AF1QipTESTscoped") {
+			t.Errorf("VrseUb asked for an album-only key: %s", p)
 		}
+	}
+	if _, err := s.DownloadTargets(context.Background(), []engine.Item{{Key: "AF1QipTESTscoped2", Album: "AF1QipTESTalbum1"}}); err == nil {
+		t.Error("album item without base URL accepted")
 	}
 }
 
