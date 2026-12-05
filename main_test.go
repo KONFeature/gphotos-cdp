@@ -26,6 +26,8 @@ func TestIsRunLevelError(t *testing.T) {
 	}{
 		{"plain item error", live, errors.New("something odd on this item"), false},
 		{"download start timeout", live, fmt.Errorf("timeout waiting for download to start for X"), false},
+		{"download start timeout sentinel", live, fmt.Errorf("%w for X", errDownloadStartTimeout), false},
+		{"per-item deadline", live, fmt.Errorf("%w: waiting for 2 jobs", errItemDeadline), false},
 		{"unexpected download", live, fmt.Errorf("x: %w", errUnexpectedDownload), false},
 		{"deadline exceeded on an item", live, fmt.Errorf("x: %w", context.DeadlineExceeded), false},
 		{"context canceled", live, fmt.Errorf("x: %w", context.Canceled), true},
@@ -43,6 +45,22 @@ func TestIsRunLevelError(t *testing.T) {
 				t.Errorf("isRunLevelError(%v) = %v, want %v", tt.err, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestWrapStepError(t *testing.T) {
+	err := wrapStepError("reading", fmt.Errorf("evaluate: %w", context.DeadlineExceeded))
+	if !errors.Is(err, errCouldNotLoadPhoto) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("deadline should map to errCouldNotLoadPhoto and keep its cause, got %v", err)
+	}
+	other := errors.New("boom")
+	err = wrapStepError("reading", other)
+	if errors.Is(err, errCouldNotLoadPhoto) || !errors.Is(err, other) {
+		t.Errorf("other errors must not be mapped, got %v", err)
+	}
+	err = wrapStepError("reading", context.Canceled)
+	if errors.Is(err, errCouldNotLoadPhoto) || !isRunLevelError(context.Background(), err) {
+		t.Errorf("cancellation must stay run-level, got %v", err)
 	}
 }
 

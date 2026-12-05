@@ -95,6 +95,22 @@ var errNavigateAborted = errors.New("navigate aborted")
 var errUnexpectedDownload = errors.New("unexpected download")
 var errCouldNotLoadPhoto = errors.New("photo page failed to load within timeout")
 var errSignedOut = errors.New("login failed: signed out of Google Photos")
+var errDownloadStartTimeout = errors.New("timeout waiting for download to start")
+var errItemDeadline = errors.New("timeout processing item")
+
+// Bounds for single steps of the per-item flow, so one stuck item fails fast.
+const photoDataReadTimeout = 10 * time.Second
+const itemDeadline = 30 * time.Minute
+
+// wrapStepError adds what failed to err. A deadline exceeded in a bounded step
+// is an item-level problem and is mapped to errCouldNotLoadPhoto, which skips the item.
+func wrapStepError(what string, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %s timed out: %w", errCouldNotLoadPhoto, what, err)
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
 var fromDate time.Time
 var toDate time.Time
 var loc GPhotosLocale
@@ -1244,7 +1260,9 @@ func (s *Session) getPhotoData(ctx context.Context, log zerolog.Logger, imageId 
 			func() {
 				unlock := acquireTabLock(log, "to activate tab for photo data")
 				defer unlock()
-				target.ActivateTarget(chromedp.FromContext(ctx).Target.TargetID).Do(ctx)
+				activateCtx, activateCancel := context.WithTimeout(ctx, 5*time.Second)
+				defer activateCancel()
+				target.ActivateTarget(chromedp.FromContext(ctx).Target.TargetID).Do(activateCtx)
 			}()
 
 			// If video is 'still processing', photo data may never load, so stop here.
@@ -1276,14 +1294,20 @@ func (s *Session) getPhotoData(ctx context.Context, log zerolog.Logger, imageId 
 				}
 			}
 
-			if err := chromedp.Run(ctx,
-				chromedp.Sleep(time.Duration(min(2000, (math.Pow(1.5, float64(n-1))-1)*50))*time.Millisecond),
+			if err := chromedp.Run(ctx, chromedp.Sleep(time.Duration(min(2000, (math.Pow(1.5, float64(n-1))-1)*50))*time.Millisecond)); err != nil {
+				return fmt.Errorf("could not extract photo data due to %w", err)
+			}
+			// The DOM reads get their own bound: an unresponsive page must not hold the item for minutes.
+			readCtx, readCancel := context.WithTimeout(ctx, photoDataReadTimeout)
+			err = chromedp.Run(readCtx,
 				chromedp.Evaluate(getContentOfFirstVisibleNodeScript(getAriaLabelSelector(loc.FileNameLabel), imageId), &filename),
 				chromedp.Evaluate(getContentOfFirstVisibleNodeScript(getAriaLabelSelector(loc.DateLabel), imageId), &dateStr),
 				chromedp.Evaluate(getContentOfFirstVisibleNodeScript(getAriaLabelSelector(loc.DateLabel)+" + div "+getAriaLabelSelector(loc.TimeLabel), imageId), &timeStr),
 				chromedp.Evaluate(getContentOfFirstVisibleNodeScript(getAriaLabelSelector(loc.DateLabel)+" + div "+getAriaLabelSelector(loc.TzLabel), imageId), &tzStr),
-			); err != nil {
-				return fmt.Errorf("could not extract photo data due to %w", err)
+			)
+			readCancel()
+			if err != nil {
+				return wrapStepError("could not extract photo data", err)
 			}
 
 			if len(dateStr) == 0 && n >= 2 {
@@ -1291,11 +1315,13 @@ func (s *Session) getPhotoData(ctx context.Context, log zerolog.Logger, imageId 
 
 				// Click on info button
 				log.Debug().Msgf("date not visible, clicking on i button")
-				if err := chromedp.Run(ctx,
+				clickCtx, clickCancel := context.WithTimeout(ctx, photoDataReadTimeout)
+				defer clickCancel()
+				if err := chromedp.Run(clickCtx,
 					target.ActivateTarget(chromedp.FromContext(ctx).Target.TargetID),
 					chromedp.Sleep(10*time.Millisecond),
 					chromedp.EvaluateAsDevTools(`document.querySelector('[data-p*="`+imageId+`"] `+getAriaLabelSelector(loc.OpenInfoMatch)+`')?.click()`, nil)); err != nil {
-					return fmt.Errorf("could not click on info button due to %w", err)
+					return wrapStepError("could not click on info button", err)
 				}
 			}
 
@@ -1386,7 +1412,7 @@ func (s *Session) startDownload(ctx context.Context, log zerolog.Logger, imageId
 				requestTimer = time.NewTimer(100 * time.Millisecond)
 			}
 		case <-timeoutTimer.C:
-			return NewDownload{}, nil, fmt.Errorf("timeout waiting for download to start for %v", imageId)
+			return NewDownload{}, nil, fmt.Errorf("%w for %v", errDownloadStartTimeout, imageId)
 		case newDownload := <-downloadChan:
 			log.Trace().Msgf("downloadChan: %v", newDownload)
 			log.Debug().Int64("duration", time.Since(start).Milliseconds()).Str("GUID", newDownload.GUID).Msgf("download started")
@@ -1590,7 +1616,9 @@ func (s *Session) downloadAndProcessItem(ctx context.Context, log zerolog.Logger
 	defer cancel()
 
 	photoDataChan := make(chan PhotoData, 2)
-	errChan := make(chan error)
+	// Buffered for every possible sender (photo data, two downloads, deadline)
+	// so they never block once this function has returned.
+	errChan := make(chan error, 4)
 	jobsRemaining := 3
 
 	go func() {
@@ -1645,7 +1673,14 @@ func (s *Session) downloadAndProcessItem(ctx context.Context, log zerolog.Logger
 
 				log.Trace().Msgf("download completed, will continue processing when photo data is ready")
 				if photoData == (PhotoData{}) {
-					photoData = <-photoDataChan
+					select {
+					case photoData = <-photoDataChan:
+					case <-ctx.Done():
+						err = ctx.Err()
+					}
+					if err != nil {
+						break
+					}
 				}
 				err = s.processDownload(log, downloadInfo, isOriginal, hasOriginal, imageId, photoData)
 				if errors.Is(err, errUnexpectedDownload) {
@@ -1667,7 +1702,7 @@ func (s *Session) downloadAndProcessItem(ctx context.Context, log zerolog.Logger
 	}
 
 	go func() {
-		deadline := time.NewTimer(30 * time.Minute)
+		deadline := time.NewTimer(itemDeadline)
 		for {
 			select {
 			case <-ctx.Done():
@@ -1676,7 +1711,7 @@ func (s *Session) downloadAndProcessItem(ctx context.Context, log zerolog.Logger
 			case <-time.After(60 * time.Second):
 				log.Trace().Msgf("downloadAndProcessItem: waiting for %d jobs to finish", jobsRemaining)
 			case <-deadline.C:
-				errChan <- fmt.Errorf("downloadAndProcessItem: timeout waiting for %d jobs for %s", jobsRemaining, imageId)
+				errChan <- fmt.Errorf("%w: waiting for %d jobs for %s", errItemDeadline, jobsRemaining, imageId)
 				return
 			}
 		}
@@ -1909,9 +1944,10 @@ func (s *Session) resync(ctx context.Context) error {
 						registered = append(registered, k.(string))
 						return true
 					})
-					log.Warn().Strs("registeredTargetIds", registered).Msgf("download routing miss: targetId=%s suggestedFilename=%s", newDownload.targetId, newDownload.suggestedFilename)
-					s.globalErrChan <- fmt.Errorf("worker with targetId %s not found for download of %s", newDownload.targetId, newDownload.suggestedFilename)
-					return
+					// Item-level problem: drop the event. The item waiting for it
+					// times out and is skipped (and counted by -maxfailures).
+					log.Warn().Strs("registeredTargetIds", registered).Msgf("download routing miss: targetId=%s suggestedFilename=%s, ignoring this download", newDownload.targetId, newDownload.suggestedFilename)
+					continue
 				}
 				go func() {
 					worker.(chan NewDownload) <- newDownload
