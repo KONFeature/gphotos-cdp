@@ -378,12 +378,12 @@ func TestShareTargetHelpers(t *testing.T) {
 func TestLibraryHEICAndLivePhotosAreMarkedLikeThePageServesThem(t *testing.T) {
 	s := newSource(&fakeTransport{})
 	items := []engine.Item{
-		{Key: "AF1QipTESTsamsung", FileName: "20250214_143848.heic"},
-		{Key: "AF1QipTESTplainjpg", FileName: "20250214_143849.jpg"},
+		{Key: "AF1QipTESTsamsung", FileName: "20240101_120000.heic"},
+		{Key: "AF1QipTESTplainjpg", FileName: "20240101_120001.jpg"},
 		{Key: "AF1QipTESTpng", FileName: "shot.png"},
-		{Key: "AF1QipTESTLIVEplain", FileName: "IMG_1458.HEIC"},
-		{Key: "AF1QipTESTLIVEEDITED", FileName: "IMG_1459.HEIC"},
-		{Key: "AF1QipTESTEDITEDheic", FileName: "IMG_1460.HEIC"},
+		{Key: "AF1QipTESTLIVEplain", FileName: "IMG_0001.HEIC"},
+		{Key: "AF1QipTESTLIVEEDITED", FileName: "IMG_0002.HEIC"},
+		{Key: "AF1QipTESTEDITEDheic", FileName: "IMG_0003.HEIC"},
 	}
 	got, err := s.DownloadTargets(context.Background(), items)
 	if err != nil {

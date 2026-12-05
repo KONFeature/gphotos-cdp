@@ -202,12 +202,12 @@ func TestHasStem(t *testing.T) {
 		expected string
 		want     bool
 	}{
-		{[]string{"IMG_1458.jpg", "IMG_1458.mov"}, "IMG_1458.HEIC", true},
-		{[]string{"IMG_1458.mov"}, "IMG_1458.HEIC", true},
-		{[]string{"IMG_9999.jpg", "IMG_9999.mov"}, "IMG_1458.HEIC", false},
-		{[]string{"IMG_1458 (1).jpg"}, "IMG_1458.HEIC", false},
+		{[]string{"IMG_0001.jpg", "IMG_0001.mov"}, "IMG_0001.HEIC", true},
+		{[]string{"IMG_0001.mov"}, "IMG_0001.HEIC", true},
+		{[]string{"IMG_9999.jpg", "IMG_9999.mov"}, "IMG_0001.HEIC", false},
+		{[]string{"IMG_0001 (1).jpg"}, "IMG_0001.HEIC", false},
 		{[]string{"a_b.jpg"}, "a\u00e9b.HEIC", true}, // Chrome replaced a character by '_'
-		{nil, "IMG_1458.HEIC", false},
+		{nil, "IMG_0001.HEIC", false},
 	} {
 		if got := hasStem(c.names, c.expected); got != c.want {
 			t.Errorf("%v vs %q: %v", c.names, c.expected, got)
@@ -236,11 +236,11 @@ func libraryZipRun(t *testing.T, fileName string, zipEntries map[string]string, 
 }
 
 func TestLibraryLivePhotoZipIsExtractedLikeAnAlbumOne(t *testing.T) {
-	sum, dl, dir := libraryZipRun(t, "IMG_1458.HEIC", map[string]string{"IMG_1458.jpg": "still", "IMG_1458.mov": "movie"}, nil)
+	sum, dl, dir := libraryZipRun(t, "IMG_0001.HEIC", map[string]string{"IMG_0001.jpg": "still", "IMG_0001.mov": "movie"}, nil)
 	if sum.Downloaded != 1 || sum.Failed != 0 {
 		t.Fatalf("%+v", sum)
 	}
-	if readFile(t, filepath.Join(dir, "IMG_1458.jpg")) != "still" || readFile(t, filepath.Join(dir, "IMG_1458.mov")) != "movie" {
+	if readFile(t, filepath.Join(dir, "IMG_0001.jpg")) != "still" || readFile(t, filepath.Join(dir, "IMG_0001.mov")) != "movie" {
 		t.Error("zip entries not published")
 	}
 	if left := dl.tmpLeft(t); len(left) != 0 {
@@ -249,7 +249,7 @@ func TestLibraryLivePhotoZipIsExtractedLikeAnAlbumOne(t *testing.T) {
 }
 
 func TestZipOfAnotherNameFailsTheItem(t *testing.T) {
-	sum, _, dir := libraryZipRun(t, "IMG_1458.HEIC", map[string]string{"IMG_7777.jpg": "x", "IMG_7777.mov": "y"}, nil)
+	sum, _, dir := libraryZipRun(t, "IMG_0001.HEIC", map[string]string{"IMG_7777.jpg": "x", "IMG_7777.mov": "y"}, nil)
 	if sum.Failed != 1 || sum.Downloaded != 0 || exists(dir) {
 		t.Errorf("%+v", sum)
 	}
@@ -292,9 +292,9 @@ func TestLooseLibraryItemKeepsTheAnnouncedJpegName(t *testing.T) {
 	k := ids(1)
 	src := newSource(day(k[0], 1))
 	u := dlURL(k[0])
-	src.targets = func(Item) []Target { return []Target{{URL: u, FileName: "20250214_143848.heic", Loose: true}} }
+	src.targets = func(Item) []Target { return []Target{{URL: u, FileName: "20240101_120000.heic", Loose: true}} }
 	dl := newDL(t, dldir)
-	dl.suggested[u] = "20250214_143848.jpg"
+	dl.suggested[u] = "20240101_120000.jpg"
 	sum, err := Run(context.Background(), quietCfg(dldir, src, dl))
 	if err != nil || sum.Downloaded != 1 || sum.Failed != 0 {
 		t.Fatalf("%+v %v", sum, err)
@@ -302,7 +302,7 @@ func TestLooseLibraryItemKeepsTheAnnouncedJpegName(t *testing.T) {
 	if r := dl.requests[0]; !r.AnyExt || r.ExpectSize != 0 {
 		t.Errorf("request %+v", r)
 	}
-	if !exists(filepath.Join(dldir, k[0], "20250214_143848.jpg")) {
+	if !exists(filepath.Join(dldir, k[0], "20240101_120000.jpg")) {
 		t.Error("announced name not kept")
 	}
 }
