@@ -192,7 +192,7 @@ func New(cfg Config) *Manager {
 func (m *Manager) Slots() int { return m.cfg.Slots }
 
 // ValidateDownloadURL accepts only https URLs without user info or port on
-// *.googleusercontent.com or lh3.google.com. URLs come from parsed network
+// *.googleusercontent.com, *.usercontent.google.com or lh3.google.com. URLs come from parsed network
 // responses and end up in a page click: nothing else may get through.
 func ValidateDownloadURL(raw string) error {
 	u, err := url.Parse(raw)
@@ -216,7 +216,8 @@ func ValidateDownloadURL(raw string) error {
 
 func allowedHost(h string) bool {
 	h = strings.ToLower(h)
-	return h == "lh3.google.com" || strings.HasSuffix(h, ".googleusercontent.com")
+	return h == "lh3.google.com" || strings.HasSuffix(h, ".googleusercontent.com") ||
+		strings.HasSuffix(h, ".usercontent.google.com") // photos.fife.usercontent.google.com: the host of the photo base URLs
 }
 
 // isPwuRequest: lh3.google.com/pwu/<token> redirects to

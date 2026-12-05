@@ -254,6 +254,7 @@ func TestValidateDownloadURL(t *testing.T) {
 		"https://lh3.google.com/pwu/TOKEN",
 		"https://video-downloads.googleusercontent.com/ADGPM2xyz?authuser=0",
 		"https://LH3.GoogleUserContent.com/rd-pwu/x",
+		"https://photos.fife.usercontent.google.com/pw/TOKEN=s0-d-I?authuser=0",
 	}
 	for _, u := range ok {
 		if err := ValidateDownloadURL(u); err != nil {
@@ -266,6 +267,9 @@ func TestValidateDownloadURL(t *testing.T) {
 		"https://evil.test/pw/x",
 		"https://x.googleusercontent.com.evil.test/pw/x",
 		"https://googleusercontent.com/pw/x",
+		"https://usercontent.google.com/pw/x",
+		"https://x.usercontent.google.com.evil.test/pw/x",
+		"https://evilusercontent.google.com/pw/x",
 		"https://user:pw@lh3.googleusercontent.com/pw/x",
 		"https://lh3.googleusercontent.com:8443/pw/x",
 		"https://photos.google.com/photo/x",
