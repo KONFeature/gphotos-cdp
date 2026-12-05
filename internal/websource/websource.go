@@ -48,7 +48,10 @@ func mapErr(err error, global bool) error {
 			return fmt.Errorf("%w: %s", gperr.ErrBlocked, blocked.Reason)
 		}
 		return fmt.Errorf("%w: HTTP %d", gperr.ErrBlocked, blocked.Status)
-	case errors.Is(err, gpweb.ErrSessionRejected):
+	case errors.Is(err, gpweb.ErrSessionRejected) && global:
+		// Listing and albums: the whole run depends on them. For details, targets
+		// and video URLs the error stays a plain item error (below): the items go
+		// through the failure streak caps, which end the run when all are refused.
 		return fmt.Errorf("%w: %v", gperr.ErrBlocked, err)
 	case errors.As(err, &schema) && global:
 		return fmt.Errorf("%w: %v", gperr.ErrSchemaDrift, err)

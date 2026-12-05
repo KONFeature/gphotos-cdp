@@ -115,7 +115,14 @@ func TestMapErr(t *testing.T) {
 		t.Errorf("page block: %v", err)
 	}
 	if !errors.Is(mapErr(gpweb.ErrSessionRejected, true), gperr.ErrBlocked) {
-		t.Error("a twice-rejected session must stop the run")
+		t.Error("a twice-rejected session must stop the run for the listing and albums")
+	}
+	// details, targets and video URLs: an item-level failure, not a run-level one
+	for _, global := range []bool{false} {
+		err := mapErr(gpweb.ErrSessionRejected, global)
+		if errors.Is(err, gperr.ErrBlocked) || errors.Is(err, gperr.ErrSignedOut) || errors.Is(err, gperr.ErrSchemaDrift) || !errors.Is(err, gpweb.ErrSessionRejected) {
+			t.Errorf("item-level second 400 must stay a plain error, got %v", err)
+		}
 	}
 	schema := &gpweb.SchemaError{RPC: "x", Path: "[0]", Want: "y"}
 	if !errors.Is(mapErr(schema, true), gperr.ErrSchemaDrift) {
@@ -247,5 +254,23 @@ func TestAlbumOnlyVideoSkipsVrseUb(t *testing.T) {
 	}
 	if len(f.rpcs) != 0 {
 		t.Errorf("rpcs %v", f.rpcs)
+	}
+}
+
+func TestSecondHTTP400IsAnItemFailureForDetailsAndRunLevelForTheListing(t *testing.T) {
+	s := newSource(&fakeTransport{status: 400})
+	_, err := s.Details(context.Background(), []string{"AF1QipTEST0001"})
+	if err == nil || errors.Is(err, gperr.ErrBlocked) || errors.Is(err, gperr.ErrSchemaDrift) {
+		t.Errorf("details: want a plain item error, got %v", err)
+	}
+	_, err = s.DownloadTargets(context.Background(), []engine.Item{{Key: "AF1QipTEST0001"}})
+	if err == nil || errors.Is(err, gperr.ErrBlocked) || errors.Is(err, gperr.ErrSchemaDrift) {
+		t.Errorf("targets: want a plain item error, got %v", err)
+	}
+	if _, _, _, err = s.ListPage(context.Background(), "", time.Time{}, time.Time{}); !errors.Is(err, gperr.ErrBlocked) {
+		t.Errorf("listing: want ErrBlocked, got %v", err)
+	}
+	if _, err = s.Albums(context.Background()); !errors.Is(err, gperr.ErrBlocked) {
+		t.Errorf("albums: want ErrBlocked, got %v", err)
 	}
 }
