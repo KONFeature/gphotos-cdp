@@ -78,6 +78,7 @@ var (
 	albumTypeFlag   = flag.String("albumtype", "album", "type of album to download (as seen in URL), has no effect if lastdone file is found or if -start contains full URL")
 	batchSizeFlag   = flag.Int("batchsize", 0, "number of photos to download in one batch")
 	execPathFlag    = flag.String("execpath", "", "path to Chrome/Chromium binary to use")
+	maxFailuresFlag = flag.Int("maxfailures", 5, "stop the sync with an error after this many consecutive items failed to download (failed items are skipped and listed in <dldir>/.failed)")
 )
 
 const gphotosUrl = "https://photos.google.com"
@@ -93,6 +94,7 @@ var errAbortBatch = errors.New("abort batch")
 var errNavigateAborted = errors.New("navigate aborted")
 var errUnexpectedDownload = errors.New("unexpected download")
 var errCouldNotLoadPhoto = errors.New("photo page failed to load within timeout")
+var errSignedOut = errors.New("login failed: signed out of Google Photos")
 var fromDate time.Time
 var toDate time.Time
 var loc GPhotosLocale
@@ -120,6 +122,9 @@ func main() {
 	}
 	if *devFlag && *profileFlag != "" {
 		log.Fatal().Msg("only one of -dev and -profile can be used")
+	}
+	if *maxFailuresFlag < 1 {
+		log.Fatal().Msg("-maxfailures must be at least 1")
 	}
 	if *albumIdFlag != "" && (*fromFlag != "" || *toFlag != "") {
 		log.Fatal().Msg("-from and -to cannot be used with -album")
@@ -238,6 +243,81 @@ type Session struct {
 	downloadedItems  sync.Map
 	newDownloadChan  chan NewDownload
 	skippedCount     atomic.Uint64
+	failures         failureStreak
+	muFailedFile     sync.Mutex
+}
+
+// failureStreak counts consecutive failed items across all workers.
+type failureStreak struct {
+	n atomic.Int64
+}
+
+// fail records one more failed item and returns the length of the streak.
+func (f *failureStreak) fail() int { return int(f.n.Add(1)) }
+
+// reset ends the streak after an item was downloaded.
+func (f *failureStreak) reset() { f.n.Store(0) }
+
+// isRunLevelError reports whether err means the whole run cannot go on (the
+// browser or the session is gone, or the sync was asked to stop) as opposed to
+// a problem with a single item. ctx is the worker's context.
+func isRunLevelError(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, errSignedOut) || errors.Is(err, errPhotoTakenBeforeFromDate) ||
+		errors.Is(err, chromedp.ErrChannelClosed) || errors.Is(err, chromedp.ErrInvalidContext) || errors.Is(err, chromedp.ErrInvalidTarget) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, s := range []string{"websocket: close", "target closed", "browser has gone", "use of closed network connection"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSignedOutLocation reports whether a page URL is a Google sign-in page.
+func isSignedOutLocation(location string) bool {
+	u, err := url.Parse(location)
+	return err == nil && u.Hostname() == "accounts.google.com"
+}
+
+// recordFailedItem appends one line (item id, timestamp, error) to <dir>/.failed.
+func recordFailedItem(dir, imageId string, when time.Time, itemErr error) error {
+	msg := strings.Join(strings.Fields(itemErr.Error()), " ")
+	f, err := os.OpenFile(filepath.Join(dir, ".failed"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(f, "%s\t%s\t%s\n", imageId, when.UTC().Format(time.RFC3339), msg); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// skipItem logs a skipped item as a warning and lists it in .failed. The item
+// has no files (they are removed on error), so the next run retries it.
+func (s *Session) skipItem(log zerolog.Logger, imageId string, err error) {
+	log.Warn().Err(err).Msg("skipping item, the next run will retry it")
+	s.muFailedFile.Lock()
+	defer s.muFailedFile.Unlock()
+	if ferr := recordFailedItem(s.downloadDir, imageId, time.Now(), err); ferr != nil {
+		log.Warn().Err(ferr).Msg("could not write to .failed")
+	}
+}
+
+// signedOut reports whether the worker's tab is on a Google sign-in page.
+func signedOut(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var location string
+	if err := chromedp.Run(ctx, chromedp.Location(&location)); err != nil {
+		return false
+	}
+	return isSignedOutLocation(location)
 }
 
 func NewSession() (*Session, error) {
@@ -2141,6 +2221,29 @@ func (s *Session) downloadWorker(workerId int, jobs <-chan Job, resultChan chan<
 				isConsecutive = true
 				if errors.Is(err, errAbortBatch) {
 					break
+				} else if err != nil && !errors.Is(err, errAlreadyDownloaded) && !errors.Is(err, errStillProcessing) && !errors.Is(err, errCouldNotLoadPhoto) {
+					if isRunLevelError(ctx, err) {
+						errChan <- err
+						return
+					}
+					if signedOut(ctx) {
+						errChan <- fmt.Errorf("%w (item %s: %v)", errSignedOut, imageId, err)
+						return
+					}
+					// Item-level failure: skip it, the files were already removed so a
+					// later run retries it. Only a streak of failures ends the run.
+					s.skipItem(log, imageId, err)
+					if streak := s.failures.fail(); streak >= *maxFailuresFlag {
+						errChan <- fmt.Errorf("%d consecutive items failed, last one %s: %w", streak, imageId, err)
+						return
+					}
+					// A late download event from the failed item must not be taken for the next one.
+					select {
+					case <-downloadChan:
+					default:
+					}
+					isConsecutive = false
+					downloadedItemId = ""
 				} else if errors.Is(err, errAlreadyDownloaded) || errors.Is(err, errStillProcessing) || errors.Is(err, errCouldNotLoadPhoto) {
 					if errors.Is(err, errStillProcessing) {
 						// Old highlight videos are no longer available
@@ -2152,13 +2255,16 @@ func (s *Session) downloadWorker(workerId int, jobs <-chan Job, resultChan chan<
 						// any partial files was already done in
 						// downloadAndProcessItem so retrying on a future run
 						// will try the item again.
-						log.Warn().Err(err).Msg("skipping photo whose page failed to load — Google Photos rendering bug")
+						if signedOut(ctx) {
+							errChan <- fmt.Errorf("%w (item %s: %v)", errSignedOut, imageId, err)
+							return
+						}
+						s.skipItem(log, imageId, err)
 						isConsecutive = false
 					}
 					downloadedItemId = ""
-				} else if err != nil {
-					errChan <- err
-					return
+				} else if downloadedItemId != "" {
+					s.failures.reset()
 				}
 				resultChan <- downloadedItemId
 			}
