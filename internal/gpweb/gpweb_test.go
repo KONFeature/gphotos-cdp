@@ -474,3 +474,18 @@ func TestItemInfoInAlbumSendsThePagesAlbumViewPayload(t *testing.T) {
 		}
 	}
 }
+
+func TestListSourceSelectsLibraryOrArchivedToo(t *testing.T) {
+	var got string
+	c, _ := newClient(t, func(rpc string, calls []callIn) string {
+		got = string(calls[0].Data)
+		return wrap(t, rpc, []string{"generic"}, []any{timeline(nil, "", 0)})
+	})
+	if _, _, _, err := c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{}); err != nil || got != "[null,null,500,null,1,1]" {
+		t.Fatalf("default payload %s %v", got, err)
+	}
+	c.ListSource = 3
+	if _, _, _, err := c.ListPage(context.Background(), Cursor{}, time.Time{}, time.Time{}); err != nil || got != "[null,null,500,null,1,3]" {
+		t.Fatalf("with archived %s %v", got, err)
+	}
+}

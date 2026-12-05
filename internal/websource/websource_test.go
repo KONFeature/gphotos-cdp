@@ -81,7 +81,7 @@ func (f *fakeTransport) Post(_ context.Context, _, body string) (int, string, er
 func newSource(f *fakeTransport) *Source {
 	c := gpweb.New(f)
 	c.MinInterval = 0
-	return New(c)
+	return New(c, false)
 }
 
 func listRow(key string, ms int64) []any {

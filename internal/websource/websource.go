@@ -22,8 +22,14 @@ type Source struct {
 
 var _ engine.Source = (*Source)(nil)
 
-// New wraps a client.
-func New(c *gpweb.Client) *Source { return &Source{C: c} }
+// New wraps a client. With includeArchived the listing also returns archived
+// items (the page's main grid hides them, and so did the stock tool).
+func New(c *gpweb.Client, includeArchived bool) *Source {
+	if includeArchived {
+		c.ListSource = 3
+	}
+	return &Source{C: c}
+}
 
 // mapErr translates gpweb errors into the engine's classes. A shape error is
 // schema drift only when global (a listing page, the album list); for the

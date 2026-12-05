@@ -42,7 +42,7 @@ const forceDriftEnv = "GPHOTOS_CDP_FORCE_DRIFT"
 // tab of ctx (internal/gpweb). A nil factory makes the api engine report itself
 // unavailable.
 var webSourceFactory = func(ctx context.Context) (engine.Source, error) {
-	var src engine.Source = websource.New(gpweb.New(&gpwebcdp.PageFetch{Ctx: ctx}))
+	var src engine.Source = websource.New(gpweb.New(&gpwebcdp.PageFetch{Ctx: ctx}), *archivedFlag)
 	if os.Getenv(forceDriftEnv) != "" {
 		src = driftSource{src}
 	}

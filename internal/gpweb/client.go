@@ -54,6 +54,9 @@ type Client struct {
 	BatchSize int
 	// PageSize for timeline requests (default 500).
 	PageSize int
+	// ListSource is the "source" field of the timeline request: 1 = the library
+	// as the main grid shows it (archived items hidden), 2 = archive, 3 = both.
+	ListSource int
 
 	mu    sync.Mutex
 	sess  *Session
@@ -63,7 +66,7 @@ type Client struct {
 
 // New returns a client with the default pacing.
 func New(t Transport) *Client {
-	return &Client{T: t, MinInterval: 500 * time.Millisecond, BatchSize: 50, PageSize: 500}
+	return &Client{T: t, MinInterval: 500 * time.Millisecond, BatchSize: 50, PageSize: 500, ListSource: 1}
 }
 
 // Invalidate drops the cached session so the next call reads fresh WIZ values (call after
@@ -156,7 +159,7 @@ func (c *Client) ListPage(ctx context.Context, cur Cursor, from, to time.Time) (
 	if cur.BeforeMs != 0 {
 		before = cur.BeforeMs
 	}
-	r, err := c.one(ctx, RPCTimeline, []any{pageID, before, c.PageSize, nil, 1, 1})
+	r, err := c.one(ctx, RPCTimeline, []any{pageID, before, c.PageSize, nil, 1, c.ListSource})
 	if err != nil {
 		return nil, cur, false, err
 	}
