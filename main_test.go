@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,5 +112,101 @@ func TestRecordFailedItem(t *testing.T) {
 	}
 	if strings.Count(string(data), "\n") != 2 {
 		t.Errorf("expected one line per failed item")
+	}
+}
+
+func TestItemBudgetUnlimited(t *testing.T) {
+	b := newItemBudget(-1)
+	for range 100 {
+		if !b.acquire() {
+			t.Fatal("unlimited budget refused an item")
+		}
+		b.release(true)
+	}
+	if b.exhausted() {
+		t.Error("unlimited budget is never exhausted")
+	}
+}
+
+func TestItemBudgetSkippedItemsKeepTheirSlot(t *testing.T) {
+	b := newItemBudget(2)
+	// skipped and failed items give the slot back
+	for range 3 {
+		if !b.acquire() {
+			t.Fatal("acquire refused")
+		}
+		b.release(false)
+	}
+	for range 2 {
+		if !b.acquire() {
+			t.Fatal("acquire refused")
+		}
+		b.release(true)
+	}
+	if !b.exhausted() {
+		t.Error("budget should be exhausted after 2 downloaded items")
+	}
+	if b.acquire() {
+		t.Error("acquire must refuse once the limit is reached")
+	}
+}
+
+func TestItemBudgetWaitsForItemsInProgress(t *testing.T) {
+	b := newItemBudget(1)
+	if !b.acquire() {
+		t.Fatal("first acquire refused")
+	}
+	got := make(chan bool)
+	go func() { got <- b.acquire() }()
+	select {
+	case <-got:
+		t.Fatal("second acquire must wait while the only slot is in progress")
+	case <-time.After(50 * time.Millisecond):
+	}
+	b.release(false) // the first item failed: its slot is free again
+	select {
+	case ok := <-got:
+		if !ok {
+			t.Error("second acquire should get the freed slot")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second acquire never woke up")
+	}
+	b.release(true)
+	if !b.exhausted() {
+		t.Error("budget should be exhausted")
+	}
+}
+
+func TestItemBudgetNeverExceedsLimitWithManyWorkers(t *testing.T) {
+	const limit = 7
+	b := newItemBudget(limit)
+	var downloaded atomic.Int64
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; b.acquire(); i++ {
+				ok := (i+w)%3 != 0 // some items fail
+				if ok {
+					downloaded.Add(1)
+				}
+				b.release(ok)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := downloaded.Load(); got != limit {
+		t.Errorf("downloaded %d items, want exactly %d", got, limit)
+	}
+}
+
+func TestIsSyncStop(t *testing.T) {
+	if !isSyncStop(errItemLimitReached) || !isSyncStop(fmt.Errorf("x: %w", errPhotoTakenBeforeFromDate)) {
+		t.Error("limit and from-date must stop the sync")
+	}
+	if isSyncStop(errors.New("other")) || isSyncStop(nil) {
+		t.Error("other errors must not stop the sync cleanly")
 	}
 }

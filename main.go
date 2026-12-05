@@ -60,7 +60,7 @@ import (
 )
 
 var (
-	nItemsFlag      = flag.Int("n", -1, "number of items to download. If negative, get them all.")
+	nItemsFlag      = flag.Int("n", -1, "number of new items to download, then stop cleanly. An item with an edited and an original file counts once. If negative, get them all.")
 	devFlag         = flag.Bool("dev", false, "dev mode. we reuse the same session dir (/tmp/gphotos-cdp), so we don't have to auth at every run.")
 	downloadDirFlag = flag.String("dldir", "", "where to write the downloads. defaults to $HOME/Downloads/gphotos-cdp.")
 	profileFlag     = flag.String("profile", "", "like -dev, but with a user-provided profile dir")
@@ -97,6 +97,7 @@ var errCouldNotLoadPhoto = errors.New("photo page failed to load within timeout"
 var errSignedOut = errors.New("login failed: signed out of Google Photos")
 var errDownloadStartTimeout = errors.New("timeout waiting for download to start")
 var errItemDeadline = errors.New("timeout processing item")
+var errItemLimitReached = errors.New("-n items downloaded")
 
 // Bounds for single steps of the per-item flow, so one stuck item fails fast.
 const photoDataReadTimeout = 10 * time.Second
@@ -262,7 +263,67 @@ type Session struct {
 	newDownloadChan  chan NewDownload
 	skippedCount     atomic.Uint64
 	failures         failureStreak
+	budget           *itemBudget
 	muFailedFile     sync.Mutex
+}
+
+// itemBudget limits the number of new items downloaded (-n). A worker takes a
+// slot before it starts an item and gives it back when the item is done: the
+// slot is kept if the item was downloaded and freed if it was skipped or failed,
+// so exactly the requested number of items is downloaded, even with several workers.
+type itemBudget struct {
+	mu       sync.Mutex
+	cond     *sync.Cond
+	limit    int // negative: unlimited
+	done     int // items downloaded
+	inflight int // items started and not finished
+}
+
+func newItemBudget(limit int) *itemBudget {
+	b := &itemBudget{limit: limit}
+	b.cond = sync.NewCond(&b.mu)
+	return b
+}
+
+// acquire blocks while the remaining slots are all taken by items in progress.
+// It returns false once the limit is reached and no further item should be started.
+func (b *itemBudget) acquire() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for b.limit >= 0 {
+		if b.done >= b.limit {
+			return false
+		}
+		if b.done+b.inflight < b.limit {
+			break
+		}
+		b.cond.Wait()
+	}
+	b.inflight++
+	return true
+}
+
+// release ends an item started with acquire.
+func (b *itemBudget) release(downloaded bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.inflight--
+	if downloaded {
+		b.done++
+	}
+	b.cond.Broadcast()
+}
+
+// exhausted reports whether the limit was reached.
+func (b *itemBudget) exhausted() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.limit >= 0 && b.done >= b.limit
+}
+
+// isSyncStop reports whether err asks to stop the sync cleanly, not as a failure.
+func isSyncStop(err error) bool {
+	return errors.Is(err, errPhotoTakenBeforeFromDate) || errors.Is(err, errItemLimitReached)
 }
 
 // failureStreak counts consecutive failed items across all workers.
@@ -408,6 +469,7 @@ func NewSession() (*Session, error) {
 		userPath:        userPath,
 		albumPath:       albumPath,
 		newDownloadChan: make(chan NewDownload),
+		budget:          newItemBudget(*nItemsFlag),
 	}
 
 	for _, e := range downloadDirEntries {
@@ -1943,6 +2005,7 @@ func (s *Session) resync(ctx context.Context) error {
 
 	// job channel routing
 	go func(ctx context.Context) {
+		limitSignaled := false
 		for {
 			select {
 			case <-ctx.Done():
@@ -1973,6 +2036,13 @@ func (s *Session) resync(ctx context.Context) error {
 						log.Warn().Msgf("we've downloaded the same item twice, this shouldn't happen")
 					} else {
 						s.downloadedItems.Store(res, struct{}{})
+					}
+					if s.budget.exhausted() && !limitSignaled {
+						limitSignaled = true
+						select {
+						case s.globalErrChan <- errItemLimitReached:
+						default:
+						}
 					}
 				} else {
 					s.skippedCount.Add(1)
@@ -2087,8 +2157,8 @@ syncAllLoop:
 
 		select {
 		case err := <-s.globalErrChan:
-			if errors.Is(err, errPhotoTakenBeforeFromDate) {
-				log.Info().Msg("found photo taken before -from date, stopping sync here")
+			if isSyncStop(err) {
+				log.Info().Msgf("stopping sync here: %v", err)
 				break syncAllLoop
 			}
 			return err
@@ -2200,8 +2270,8 @@ syncAllLoop:
 
 			select {
 			case err := <-s.globalErrChan:
-				if errors.Is(err, errPhotoTakenBeforeFromDate) {
-					log.Info().Msg("found photo taken before -from date, stopping sync here")
+				if isSyncStop(err) {
+					log.Info().Msgf("stopping sync here: %v", err)
 					break syncAllLoop
 				}
 				return err
@@ -2219,7 +2289,7 @@ syncAllLoop:
 	close(jobChan)
 
 	for err := range s.globalErrChan {
-		if !errors.Is(err, errPhotoTakenBeforeFromDate) {
+		if !isSyncStop(err) {
 			return err
 		}
 	}
@@ -2268,7 +2338,12 @@ func (s *Session) downloadWorker(workerId int, jobs <-chan Job, resultChan chan<
 				log := log.With().Str("itemId", imageId).Int("batchItemIndex", i).Logger()
 
 				log.Trace().Msgf("processing batch item %d", i)
+				if !s.budget.acquire() {
+					log.Debug().Msg("-n limit reached, not starting this item")
+					break
+				}
 				downloadedItemId, err := s.doWorkerBatchItem(ctx, log, imageId, downloadChan, isConsecutive)
+				s.budget.release(err == nil && downloadedItemId != "")
 				isConsecutive = true
 				if errors.Is(err, errAbortBatch) {
 					break
@@ -2454,7 +2529,9 @@ func (s *Session) navRight(log zerolog.Logger) func(ctx context.Context) error {
 
 // Check if there are folders in the download dir that were not seen in gphotos
 func (s *Session) checkForRemovedFiles(ctx context.Context) error {
-	if *removedFlag {
+	if *removedFlag && s.budget.exhausted() {
+		log.Warn().Msg("-n stopped the sync early, so the list of removed items would be wrong: not checking for removed files")
+	} else if *removedFlag {
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 		defer cancel()
 
