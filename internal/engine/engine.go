@@ -834,11 +834,14 @@ func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
 	return total, nil
 }
 
-// DiskAlmostFull reports whether less than the default minimum (2 GiB) is free on the
-// filesystem of dir; an unreadable value is "no".
-func DiskAlmostFull(dir string) bool {
+// DiskAlmostFull reports whether less than minFree bytes (Config.MinFreeBytes; 0 means
+// the default, 2 GiB) are free on the filesystem of dir; an unreadable value is "no".
+func DiskAlmostFull(dir string, minFree uint64) bool {
+	if minFree == 0 {
+		minFree = defaultMinFree
+	}
 	free, err := freeBytes(dir)
-	return err == nil && free < defaultMinFree
+	return err == nil && free < minFree
 }
 
 func (e *engine) diskLow() bool {

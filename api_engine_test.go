@@ -35,6 +35,8 @@ func TestAPIWorkers(t *testing.T) {
 
 func TestHandleAPIResultFallbackDecision(t *testing.T) {
 	s := &Session{}
+	defer func(old func(context.Context) error) { fallbackPageCheck = old }(fallbackPageCheck)
+	fallbackPageCheck = func(context.Context) error { return nil } // no browser here: a healthy tab
 	if s.handleAPIResult(context.TODO(), engineAuto, engine.Summary{}, nil) {
 		t.Error("success must not fall back")
 	}
@@ -193,5 +195,34 @@ func TestIsSignedOutLocationUsesTheSharedClassifier(t *testing.T) {
 		if got := isSignedOutLocation(loc); got != want {
 			t.Errorf("%s: %v", loc, got)
 		}
+	}
+}
+
+func TestFallbackNeverHappensWhenTheTabCannotBeRead(t *testing.T) {
+	drift := fmt.Errorf("list page 0: %w", gperr.ErrSchemaDrift)
+	unreadable := errors.New("target closed")
+	fallback, err := decideFallback(context.Background(), engineAuto, false, engine.Summary{}, drift,
+		func(context.Context) error { return fmt.Errorf("the browser tab cannot be read: %w", unreadable) })
+	if fallback || !errors.Is(err, unreadable) {
+		t.Fatalf("fallback=%v err=%v", fallback, err)
+	}
+	// a dead context makes the real check fail, not pass
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := fallbackCheck(ctx); err == nil {
+		t.Error("an unreadable tab must fail the fallback check")
+	}
+	if err := sessionCheck(ctx); err != nil {
+		t.Errorf("the run-level check stays lenient: %v", err)
+	}
+}
+
+func TestDiskAlmostFullUsesTheGivenLimit(t *testing.T) {
+	dir := t.TempDir()
+	if engine.DiskAlmostFull(dir, 1) {
+		t.Error("1 byte free is always available")
+	}
+	if !engine.DiskAlmostFull(dir, 1<<62) {
+		t.Error("a limit above any disk must report almost full")
 	}
 }

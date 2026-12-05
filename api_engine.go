@@ -77,13 +77,33 @@ func apiWorkers(explicit bool, flagValue int64) int {
 // gperr.ErrSignedOut for sign-in pages, gperr.ErrBlocked for captcha, "sorry" and
 // "unusual traffic" pages. An unreadable page is not evidence of either.
 func sessionCheck(ctx context.Context) error {
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	var st [2]string
-	if err := chromedp.Run(cctx, chromedp.Evaluate(`[location.href, document.title]`, &st)); err != nil {
+	st, err := readTabState(ctx)
+	if err != nil {
 		return nil
 	}
 	return gperr.ClassifyPage(st[0], st[1])
+}
+
+// fallbackCheck is sessionCheck for the decision to hand over to the DOM engine:
+// an unreadable tab is an error too, because nothing says the session is fine.
+func fallbackCheck(ctx context.Context) error {
+	st, err := readTabState(ctx)
+	if err != nil {
+		return fmt.Errorf("the browser tab cannot be read: %w", err)
+	}
+	return gperr.ClassifyPage(st[0], st[1])
+}
+
+// fallbackPageCheck is replaced by tests that have no browser.
+var fallbackPageCheck = fallbackCheck
+
+// readTabState returns the location and title of the main page of ctx.
+func readTabState(ctx context.Context) ([2]string, error) {
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var st [2]string
+	err := chromedp.Run(cctx, chromedp.Evaluate(`[location.href, document.title]`, &st))
+	return st, err
 }
 
 // runAPIEngine runs -list, -albums or a sync with the api engine. ctx is the
@@ -117,20 +137,22 @@ func (s *Session) runAPIEngine(ctx, startupCtx context.Context, workers int) (en
 		return sum, err
 	}
 
+	// The disk check of the download manager reads the engine's own limit.
+	var cfg engine.Config
 	mgr, err := dlmgr.NewChrome(ctx, dlmgr.Config{
 		Dir:          s.downloadDirTmp,
 		Slots:        workers,
 		StartTimeout: 90 * time.Second,
 		StallTimeout: 90 * time.Second,
 		Logger:       log.Logger,
-		DiskLow:      func() bool { return engine.DiskAlmostFull(s.downloadDir) },
+		DiskLow:      func() bool { return engine.DiskAlmostFull(s.downloadDir, cfg.MinFreeBytes) },
 	})
 	if err != nil {
 		return sum, fmt.Errorf("%w: %w", errAPIUnavailable, err)
 	}
 	defer mgr.Close()
 
-	return engine.Run(ctx, engine.Config{
+	cfg = engine.Config{
 		DownloadDir:     s.downloadDir,
 		Source:          src,
 		Downloader:      mgr,
@@ -145,7 +167,8 @@ func (s *Session) runAPIEngine(ctx, startupCtx context.Context, workers int) (en
 		IncludeArchived: *archivedFlag,
 		CheckSession:    sessionCheck,
 		Logger:          log.Logger,
-	})
+	}
+	return engine.Run(ctx, cfg)
 }
 
 // handleAPIResult decides what a failed api run means. It returns true when
@@ -157,7 +180,7 @@ func (s *Session) handleAPIResult(ctx context.Context, mode string, sum engine.S
 	if err == nil {
 		return false
 	}
-	fallback, err = decideFallback(ctx, mode, *listFlag || *albumsFlag, sum, err, sessionCheck)
+	fallback, err = decideFallback(ctx, mode, *listFlag || *albumsFlag, sum, err, fallbackPageCheck)
 	if fallback {
 		log.Error().Err(err).Msg("API ENGINE UNUSABLE, falling back to the slow DOM engine for this run")
 		return true
@@ -177,8 +200,9 @@ func (s *Session) handleAPIResult(ctx context.Context, mode string, sum engine.S
 
 // decideFallback applies shouldFallBack, then looks at the page again: the DOM
 // engine would crawl a tab that may be on a sign-in or block page by now, so it
-// never takes over when the check fails. In that case the returned error is the
-// check's (wrapping gperr.ErrSignedOut or gperr.ErrBlocked) and fallback is false.
+// never takes over when the check fails, which includes a tab that cannot be read.
+// In that case the returned error wraps the check's (gperr.ErrSignedOut,
+// gperr.ErrBlocked or the read error) and fallback is false.
 func decideFallback(ctx context.Context, mode string, listing bool, sum engine.Summary, err error, check func(context.Context) error) (bool, error) {
 	if !shouldFallBack(mode, listing, sum, err) {
 		return false, err
