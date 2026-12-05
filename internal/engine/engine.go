@@ -133,8 +133,12 @@ func (e *engine) run(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	e.newItems.Store(int64(len(missing)))
-	e.log.Info().Int("listed", int(e.listed.Load())).Int("new", len(missing)).Int("skipped", int(e.skipped.Load())).Msg("listing done")
+	planned := len(missing)
+	if e.cfg.Limit >= 0 {
+		planned = min(planned, e.cfg.Limit)
+	}
+	e.newItems.Store(int64(planned))
+	e.log.Info().Int("listed", int(e.listed.Load())).Int("new", planned).Int("skipped", int(e.skipped.Load())).Msg("listing done")
 
 	if complete && e.cfg.Removed {
 		if err := e.writeRemoved(local, seen); err != nil {
@@ -153,6 +157,11 @@ func (e *engine) run(ctx context.Context) (err error) {
 func (e *engine) list(ctx context.Context, local map[string]struct{}) (missing []Item, seen map[string]struct{}, complete bool, err error) {
 	p := newPager(e.cfg.Source, e.cfg.Album, e.cfg.From, e.cfg.To)
 	limited := e.cfg.Limit >= 0
+	// A few spare candidates stand in for items that fail while -n counts successes.
+	stopAt := e.cfg.Limit
+	if limited && stopAt > 0 {
+		stopAt += max(e.cfg.MaxFailures, 5)
+	}
 	reachedEnd, err := p.each(ctx, func(items []Item) (bool, error) {
 		for _, it := range items {
 			e.listed.Add(1)
@@ -168,13 +177,13 @@ func (e *engine) list(ctx context.Context, local map[string]struct{}) (missing [
 			}
 			missing = append(missing, it)
 		}
-		return limited && len(missing) >= e.cfg.Limit, nil
+		return limited && len(missing) >= stopAt, nil
 	})
 	if err != nil {
 		return nil, nil, false, err
 	}
-	if limited && len(missing) > e.cfg.Limit {
-		missing = missing[:e.cfg.Limit]
+	if limited && e.cfg.Limit == 0 {
+		missing = nil
 	}
 	unbounded := e.cfg.From.IsZero() && e.cfg.To.IsZero() && e.cfg.Album == ""
 	if unbounded && e.listed.Load() == 0 && len(local) > 0 {
@@ -222,6 +231,9 @@ func (e *engine) download(ctx context.Context, missing []Item) error {
 	defer cancel()
 
 	e.toDo.Store(int64(len(missing)))
+	if e.cfg.Limit >= 0 {
+		e.toDo.Store(int64(min(len(missing), e.cfg.Limit)))
+	}
 	e.dlStart.Store(time.Now().UnixNano())
 	st := &runState{}
 	setFatal := func(err error) {
