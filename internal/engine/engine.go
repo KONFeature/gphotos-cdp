@@ -75,7 +75,7 @@ type Summary struct {
 	Downloaded  int
 	Skipped     int // already on disk
 	Failed      int
-	Unresolved  int // album items without a library counterpart
+	AlbumOnly   int // album items not in the library, saved under their album-scoped key
 	Bytes       int64
 	Wall        time.Duration
 	ListingDone bool // the listing finished without error (downloads may still have failed)
@@ -128,7 +128,7 @@ type engine struct {
 
 	listed, newItems, skipped atomic.Int64
 	downloaded, failed        atomic.Int64
-	unresolved                atomic.Int64
+	albumOnly                 atomic.Int64
 	bytes                     atomic.Int64
 	listingDone               atomic.Bool
 	dlStart                   atomic.Int64 // unix nano when the download phase began
@@ -139,7 +139,7 @@ type engine struct {
 func (e *engine) summary() Summary {
 	return Summary{
 		Listed: int(e.listed.Load()), New: int(e.newItems.Load()), Downloaded: int(e.downloaded.Load()),
-		Skipped: int(e.skipped.Load()), Failed: int(e.failed.Load()), Unresolved: int(e.unresolved.Load()),
+		Skipped: int(e.skipped.Load()), Failed: int(e.failed.Load()), AlbumOnly: int(e.albumOnly.Load()),
 		Bytes: e.bytes.Load(), ListingDone: e.listingDone.Load(),
 	}
 }
@@ -265,8 +265,12 @@ func (e *engine) listAlbum(ctx context.Context, local map[string]struct{}, enoug
 		for _, ai := range items {
 			lib, ok := byDedup[ai.DedupKey]
 			if ai.DedupKey == "" || !ok {
-				e.unresolved.Add(1)
-				continue
+				// Not in the library (e.g. someone else's photo in a shared
+				// album): saved under its album-scoped key, as the dom engine
+				// does, and resolved in the context of the album.
+				lib = ai
+				lib.Album = e.cfg.Album
+				e.albumOnly.Add(1)
 			}
 			if _, dup := taken[lib.Key]; dup {
 				continue
@@ -281,8 +285,8 @@ func (e *engine) listAlbum(ctx context.Context, local map[string]struct{}, enoug
 	if err != nil {
 		return nil, err
 	}
-	if n := e.unresolved.Load(); n > 0 {
-		e.log.Warn().Int64("unresolved", n).Msg("album items without a library counterpart (not downloaded)")
+	if n := e.albumOnly.Load(); n > 0 {
+		e.log.Info().Int64("album_only", n).Msg("album items that are not in the library are saved under their album-scoped key")
 	}
 	if e.cfg.Limit == 0 {
 		missing = nil
@@ -446,7 +450,36 @@ func (e *engine) feed(ctx context.Context, missing []Item, b *budget, jobs chan<
 	}
 }
 
+// resolveChunk resolves a chunk of items; when a batched request fails for a
+// reason that is not run-level, the items are retried one by one so that one
+// bad item (e.g. an album-only item the source cannot resolve) does not fail
+// its 49 neighbours.
 func (e *engine) resolveChunk(ctx context.Context, chunk []Item) []job {
+	jobs := e.resolveBatch(ctx, chunk)
+	if len(chunk) < 2 {
+		return jobs
+	}
+	failed := 0
+	for _, j := range jobs {
+		if j.err != nil {
+			if isRunLevel(ctx, j.err) {
+				return jobs
+			}
+			failed++
+		}
+	}
+	if failed < len(jobs) {
+		return jobs
+	}
+	e.log.Warn().Int("items", len(chunk)).Err(jobs[0].err).Msg("batched lookup failed, retrying the items one by one")
+	out := make([]job, 0, len(chunk))
+	for _, it := range chunk {
+		out = append(out, e.resolveBatch(ctx, []Item{it})...)
+	}
+	return out
+}
+
+func (e *engine) resolveBatch(ctx context.Context, chunk []Item) []job {
 	keys := make([]string, len(chunk))
 	for i, it := range chunk {
 		keys[i] = it.Key

@@ -128,17 +128,27 @@ func (s *Source) Details(ctx context.Context, keys []string) (map[string]engine.
 // batched VrseUb lookup; a video's URL is asked for (pLFTfd, one key per call)
 // by the worker right before its download, through Target.Resolve.
 func (s *Source) DownloadTargets(ctx context.Context, items []engine.Item) (map[string][]engine.Target, error) {
-	var photoKeys []string
+	// One lookup per context: the library, and each album for album-only items.
+	photoKeys := map[string][]string{}
 	for _, it := range items {
 		if !it.IsVideo {
-			photoKeys = append(photoKeys, it.Key)
+			photoKeys[it.Album] = append(photoKeys[it.Album], it.Key)
 		}
 	}
-	var infos map[string]gpweb.Info
-	if len(photoKeys) > 0 {
+	infos := map[string]gpweb.Info{}
+	for album, keys := range photoKeys {
+		var m map[string]gpweb.Info
 		var err error
-		if infos, err = s.C.ItemInfo(ctx, photoKeys); err != nil {
+		if album == "" {
+			m, err = s.C.ItemInfo(ctx, keys)
+		} else {
+			m, err = s.C.ItemInfoInAlbum(ctx, album, keys)
+		}
+		if err != nil {
 			return nil, mapErr(err, false)
+		}
+		for k, in := range m {
+			infos[k] = in
 		}
 	}
 	out := make(map[string][]engine.Target, len(items))

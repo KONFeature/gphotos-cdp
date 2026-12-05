@@ -451,3 +451,26 @@ func TestOriginalName(t *testing.T) {
 		}
 	}
 }
+
+func TestItemInfoInAlbumSendsThePagesAlbumViewPayload(t *testing.T) {
+	var got string
+	c, _ := newClient(t, func(rpc string, calls []callIn) string {
+		got = string(calls[0].Data)
+		return wrap(t, rpc, []string{"1"}, []any{infoPayload("AF1QipTESTscoped", false, false)})
+	})
+	in, err := c.ItemInfoInAlbum(context.Background(), "AF1QipTESTalbum1", []string{"AF1QipTESTscoped"})
+	if err != nil || in["AF1QipTESTscoped"].DownloadURL == "" {
+		t.Fatalf("%+v %v", in, err)
+	}
+	if got != `["AF1QipTESTscoped","AF1QipTESTalbum1",null,1,null,null,null,[1]]` {
+		t.Errorf("payload %s", got)
+	}
+	if _, err := c.ItemInfoInAlbum(context.Background(), "", []string{"AF1QipTESTscoped"}); err == nil {
+		t.Error("empty album key accepted")
+	}
+	for _, bad := range []any{[]any{"short", nil, nil, 1}, []any{"AF1QipTESTscoped", "a b", nil, 1}, []any{"AF1QipTESTscoped"}, []any{"AF1QipTESTscoped", nil, nil, 1, 2}} {
+		if err := checkAllowed(RPCItemInfo, bad); err == nil {
+			t.Errorf("%v allowed", bad)
+		}
+	}
+}

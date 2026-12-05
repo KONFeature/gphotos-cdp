@@ -18,10 +18,11 @@ import (
 // fakeTransport answers batchexecute requests with synthetic payloads (invented
 // keys and names).
 type fakeTransport struct {
-	status   int
-	rpcs     []string
-	videoReq int
-	timeline []any // payload of lcxiM
+	status        int
+	rpcs          []string
+	videoReq      int
+	timeline      []any // payload of lcxiM
+	vrseuPayloads []string
 }
 
 func (f *fakeTransport) Session(context.Context) (gpweb.Session, error) {
@@ -55,6 +56,7 @@ func (f *fakeTransport) Post(_ context.Context, _, body string) (int, string, er
 		case gpweb.RPCItemInfo:
 			var k []any
 			_ = json.Unmarshal([]byte(data), &k)
+			f.vrseuPayloads = append(f.vrseuPayloads, data)
 			key := k[0].(string)
 			thumb := []any{"https://photos.example/" + key, 1.0, 1.0, nil, nil}
 			if strings.Contains(key, "EDITED") {
@@ -199,6 +201,27 @@ func TestDownloadTargetsPlainEditedVideo(t *testing.T) {
 	for _, r := range f.rpcs {
 		if r != gpweb.RPCItemInfo && r != gpweb.RPCVideoURL {
 			t.Errorf("unexpected rpc %s", r)
+		}
+	}
+}
+
+func TestAlbumOnlyPhotosAreLookedUpInTheAlbumContext(t *testing.T) {
+	f := &fakeTransport{}
+	s := newSource(f)
+	items := []engine.Item{
+		{Key: "AF1QipTESTplain", FileName: "a.jpg"},
+		{Key: "AF1QipTESTscoped", FileName: "b.jpg", Album: "AF1QipTESTalbum1"},
+	}
+	got, err := s.DownloadTargets(context.Background(), items)
+	if err != nil || len(got["AF1QipTESTplain"]) != 1 || len(got["AF1QipTESTscoped"]) != 1 {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if len(f.rpcs) != 2 {
+		t.Errorf("one VrseUb request per context, got %v", f.rpcs)
+	}
+	for _, p := range f.vrseuPayloads {
+		if strings.Contains(p, "AF1QipTESTscoped") && !strings.Contains(p, `"AF1QipTESTalbum1"`) {
+			t.Errorf("album context missing: %s", p)
 		}
 	}
 }

@@ -36,7 +36,21 @@ func (e *ErrNotAllowed) Error() string {
 // safe with one specific shape.
 func checkAllowed(rpc string, data any) error {
 	switch rpc {
-	case RPCTimeline, RPCBulkInfo, RPCDetails, RPCItemInfo, RPCAlbums, RPCAlbumItems:
+	case RPCTimeline, RPCBulkInfo, RPCDetails, RPCAlbums, RPCAlbumItems:
+		return nil
+	case RPCItemInfo:
+		// the two shapes the page sends: [key,null,null,1] (library) and
+		// [key,albumKey,null,1,null,null,null,[1]] (inside an album)
+		var got []any
+		if err := roundTrip(data, &got); err != nil || (len(got) != 4 && len(got) != 8) {
+			return &ErrNotAllowed{rpc, "payload must be [key,null|albumKey,null,1(,null,null,null,[1])]"}
+		}
+		if k, ok := got[0].(string); !ok || !mediaKeyRE.MatchString(k) {
+			return &ErrNotAllowed{rpc, "payload[0] must be a media key"}
+		}
+		if a, ok := got[1].(string); got[1] != nil && (!ok || !mediaKeyRE.MatchString(a)) {
+			return &ErrNotAllowed{rpc, "payload[1] must be null or an album key"}
+		}
 		return nil
 	case RPCUploadList:
 		// EzkLib also serves search and favourites views: only the upload-date listing is allowed.

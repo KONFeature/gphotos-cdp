@@ -356,7 +356,7 @@ func TestRemovedRefusesSuspiciousLists(t *testing.T) {
 	})
 }
 
-func TestAlbumSyncJoinsOnDedupKeyAndDownloadsLibraryIds(t *testing.T) {
+func TestAlbumSyncJoinsOnDedupKeyAndKeepsAlbumOnlyItemsUnderTheirScopedKey(t *testing.T) {
 	dldir := t.TempDir()
 	k := ids(4)
 	src := newSource(day(k[0], 4), day(k[1], 3), day(k[2], 2), day(k[3], 1))
@@ -364,6 +364,16 @@ func TestAlbumSyncJoinsOnDedupKeyAndDownloadsLibraryIds(t *testing.T) {
 	a0, a1, a2 := day("ALBUMSCOPED0001", 4), day("ALBUMSCOPED0002", 2), day("ALBUMSCOPED0003", 9)
 	a0.DedupKey, a1.DedupKey, a2.DedupKey = "DEDUP-"+k[0], "DEDUP-"+k[2], "DEDUP-NOT-IN-LIBRARY"
 	src.albumItems = map[string][]Item{"ALBUMKEY1234": {a0, a1, a2}}
+	album := &albumSeen{}
+	src.targetsErr = func(it Item) error {
+		if it.Album != "" {
+			if it.Album != "ALBUMKEY1234" {
+				return errors.New("wrong album context")
+			}
+			album.seen = append(album.seen, it.Key)
+		}
+		return nil
+	}
 	dl := newDL(t, dldir)
 	cfg := quietCfg(dldir, src, dl)
 	cfg.Album = "ALBUMKEY1234"
@@ -371,8 +381,14 @@ func TestAlbumSyncJoinsOnDedupKeyAndDownloadsLibraryIds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum.Downloaded != 2 || sum.Unresolved != 1 {
+	if sum.Downloaded != 3 || sum.AlbumOnly != 1 {
 		t.Errorf("summary %+v", sum)
+	}
+	if !exists(filepath.Join(dldir, "ALBUMSCOPED0003", "ALBUMSCOPED0003.jpg")) {
+		t.Error("album-only item not saved under its album-scoped key")
+	}
+	if len(album.seen) != 1 || album.seen[0] != "ALBUMSCOPED0003" {
+		t.Errorf("only the album-only item is looked up in the album context: %v", album.seen)
 	}
 	for _, id := range []string{k[0], k[2]} {
 		if !exists(filepath.Join(dldir, id, id+".jpg")) {
@@ -569,5 +585,33 @@ func TestTargetResolveRunsInTheWorkerRightBeforeTheDownload(t *testing.T) {
 	}
 	if !exists(filepath.Join(dldir, k[0], k[0]+".jpg")) || exists(filepath.Join(dldir, k[1])) {
 		t.Error("wrong files")
+	}
+}
+
+type albumSeen struct{ seen []string }
+
+func TestOneBadItemDoesNotFailItsBatch(t *testing.T) {
+	dldir := t.TempDir()
+	k := ids(5)
+	var items []Item
+	for i, id := range k {
+		items = append(items, day(id, 10-i))
+	}
+	src := newSource(items...)
+	src.targetsErr = func(it Item) error {
+		if it.Key == k[2] {
+			return errors.New("rpc VrseUb failed with code [5]")
+		}
+		return nil
+	}
+	sum, err := Run(context.Background(), quietCfg(dldir, src, newDL(t, dldir)))
+	if err != nil || sum.Downloaded != 4 || sum.Failed != 1 {
+		t.Fatalf("%v %+v", err, sum)
+	}
+	if exists(filepath.Join(dldir, k[2])) || !exists(filepath.Join(dldir, k[3])) {
+		t.Error("wrong folders")
+	}
+	if lines := failedLines(t, dldir); len(lines) != 1 || !strings.HasPrefix(lines[0], k[2]+"\t") {
+		t.Errorf(".failed: %v", lines)
 	}
 }

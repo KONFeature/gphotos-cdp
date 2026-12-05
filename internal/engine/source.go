@@ -18,6 +18,9 @@ type Item struct {
 	// DedupKey is stable across library and album listings: it is how an album
 	// item is joined to its library item.
 	DedupKey string
+	// Album is set on an album item that is not in the library: Key is then
+	// album-scoped and lookups must be made in the context of this album.
+	Album string
 
 	CaptureMs   int64 // capture instant, UTC, ms since epoch
 	TZOffsetMs  int64 // offset of the photo's own zone from UTC, ms (valid if HasTZOffset)

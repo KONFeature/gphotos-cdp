@@ -213,12 +213,31 @@ func (c *Client) Details(ctx context.Context, keys []string) (map[string]Details
 
 // ItemInfo fetches download URLs and edit state (VrseUb), BatchSize calls per request.
 func (c *Client) ItemInfo(ctx context.Context, keys []string) (map[string]Info, error) {
+	return c.itemInfo(ctx, "", keys)
+}
+
+// ItemInfoInAlbum is ItemInfo for album-scoped keys (items of an album that are not in
+// the library, e.g. other people's photos in a shared album). The page sends the album key
+// as second element when a photo is opened inside an album.
+func (c *Client) ItemInfoInAlbum(ctx context.Context, albumKey string, keys []string) (map[string]Info, error) {
+	if albumKey == "" {
+		return nil, errors.New("gpweb: ItemInfoInAlbum needs an album key")
+	}
+	return c.itemInfo(ctx, albumKey, keys)
+}
+
+func (c *Client) itemInfo(ctx context.Context, albumKey string, keys []string) (map[string]Info, error) {
 	out := make(map[string]Info, len(keys))
 	for _, chunk := range chunks(keys, c.BatchSize) {
 		calls := make([]Call, len(chunk))
 		for i, k := range chunk {
-			// the page sends [key, null, null, 1]
-			calls[i] = Call{RPC: RPCItemInfo, Data: []any{k, nil, nil, 1}, ID: strconv.Itoa(i + 1)}
+			// the page sends [key, null, null, 1] in the library view and
+			// [key, albumKey, null, 1, null, null, null, [1]] inside an album
+			data := []any{k, nil, nil, 1}
+			if albumKey != "" {
+				data = []any{k, albumKey, nil, 1, nil, nil, nil, []any{1}}
+			}
+			calls[i] = Call{RPC: RPCItemInfo, Data: data, ID: strconv.Itoa(i + 1)}
 		}
 		m, err := c.do(ctx, calls)
 		if err != nil {
