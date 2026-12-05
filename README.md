@@ -22,6 +22,31 @@ gphotos-cdp -dev -dldir photos -album 1234567890ABCDEF
 gphotos-cdp -h
 ```
 
+Failures and limits
+--------
+
+- An item that fails to download (page does not load, download does not start, ...)
+  is skipped with a warning and the sync goes on. It has no files in `<dldir>`,
+  so the next run tries it again. Skipped items are listed in `<dldir>/.failed`
+  (item id, time, error; rewritten at the end of each run with the items that still
+  fail). Items that were already listed there are retried but do not count towards
+  the limit below.
+- `-maxfailures N` (default 5): stop with an error after N consecutive failed items.
+  Items whose page did not load have a limit of 4*N. A lost browser, a signed-out
+  session or a full disk always stop the run.
+- `-n N`: stop cleanly (exit code 0) after N new items were downloaded. An edited item
+  that also has an `_original` file counts once.
+
+Languages
+--------
+
+The Google Photos UI is read through its labels, so the labels of the account's
+language are needed. `locales.yaml` is built into the program (en, es, es-419, nl, fr).
+The page's language is matched exactly first, then by its base language
+(`fr-FR` uses `fr`). To fix or add a language, point `GPHOTOS_LOCALE_FILE` to a YAML
+file in the same format: each entry in it replaces the built-in entry of that name
+entirely (it is not merged), so copy the built-in entry and edit it.
+
 What?
 --------
 
