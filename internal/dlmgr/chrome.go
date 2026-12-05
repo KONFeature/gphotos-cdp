@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"time"
 
 	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 
@@ -44,7 +46,34 @@ func NewChrome(ctx context.Context, cfg Config) (*Manager, error) {
 	cfg.Trigger = func(tctx context.Context, rawURL string) error { return clickAnchor(ctx, tctx, rawURL) }
 	m := New(cfg)
 	chromedp.ListenBrowser(ctx, m.HandleEvent)
+	// Navigations of any frame of the tab (the page, and the hidden download
+	// iframes) to a sign-in, captcha or block page end the run before the page
+	// commits to them.
+	chromedp.ListenTarget(ctx, func(ev any) {
+		switch e := ev.(type) {
+		case *page.EventFrameRequestedNavigation:
+			if err := navigationStop(e.URL); err != nil {
+				m.Trip(err)
+			}
+		case *page.EventFrameNavigated:
+			if e.Frame != nil {
+				if err := navigationStop(e.Frame.URL); err != nil {
+					m.Trip(err)
+				}
+			}
+		}
+	})
 	return m, nil
+}
+
+// navigationStop classifies a navigation target with the shared stop-page
+// classifier. The passive ServiceLogin request every Photos page load makes
+// (cookie sync) is not a stop page.
+func navigationStop(rawURL string) error {
+	if u, err := url.Parse(rawURL); err == nil && u.Query().Get("passive") == "true" {
+		return nil
+	}
+	return gperr.ClassifyLocation(rawURL)
 }
 
 // clickAnchor runs the click in the page of pageCtx, bounded by tctx, inside a
@@ -64,19 +93,19 @@ func clickAnchor(pageCtx, tctx context.Context, rawURL string) error {
 	js := `(function(u){const f=document.createElement('iframe');f.style.display='none';` +
 		`(document.body||document.documentElement).appendChild(f);const d=f.contentDocument;` +
 		`const a=d.createElement('a');a.href=u;a.download='';a.rel='noopener';d.body.appendChild(a);a.click();` +
-		`setTimeout(()=>f.remove(),120000);return location.href})(` + string(u) + `)`
+		`setTimeout(()=>f.remove(),120000);return [location.href,document.title]})(` + string(u) + `)`
 
 	runCtx, cancel := context.WithCancel(pageCtx)
 	defer cancel()
 	stop := context.AfterFunc(tctx, cancel)
 	defer stop()
 
-	var location string
-	err = chromedp.Run(runCtx, chromedp.Evaluate(js, &location, func(p *runtime.EvaluateParams) *runtime.EvaluateParams {
+	var state [2]string
+	err = chromedp.Run(runCtx, chromedp.Evaluate(js, &state, func(p *runtime.EvaluateParams) *runtime.EvaluateParams {
 		return p.WithUserGesture(true)
 	}))
 	if err != nil {
 		return err
 	}
-	return gperr.ClassifyLocation(location)
+	return gperr.ClassifyPage(state[0], state[1])
 }

@@ -19,6 +19,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/chromedp/cdproto/browser"
@@ -40,6 +42,8 @@ var (
 	ErrInterrupted = errors.New("download interrupted by the browser")
 	// ErrBadFile: the completed file is empty or does not have the announced size.
 	ErrBadFile = errors.New("downloaded file is empty or has the wrong size")
+	// ErrSizeMismatch: the completed file does not have the size the source announced.
+	ErrSizeMismatch = errors.New("downloaded file does not have the expected size")
 	// ErrNameMismatch: Chrome announced another file name than the expected one.
 	ErrNameMismatch = errors.New("downloaded file name is not the expected one")
 	// ErrInFlight: another fetch of the same resource is already waiting for
@@ -69,8 +73,19 @@ type Config struct {
 	StallTimeout time.Duration // no new bytes for this long cancels the download (default 90s)
 	// MinBytesPerWindow: a download that received fewer bytes than this in a
 	// whole StallTimeout window is cancelled, so a trickle cannot hold a slot
-	// forever (default 64 KiB).
+	// forever (default 1 MiB per 90 s window).
 	MinBytesPerWindow int64
+	// MaxDuration is a hard cap on one download, begin to end (default 60 min).
+	MaxDuration time.Duration
+	// PwuQuarantine: after a pwu (original of an edited item) request was aborted
+	// before any download was bound to it, its slot stays unavailable this long, so
+	// that a late event of the aborted request cannot be taken for the next one
+	// (default 10 s).
+	PwuQuarantine time.Duration
+	// DiskLow, if set, reports whether the disk is almost full. It is read when
+	// Chrome interrupts a download, before the partial file is removed (removing it
+	// frees space and would hide the cause).
+	DiskLow func() bool
 	// After BackoffAfter consecutive failed fetches (default 3), each new
 	// fetch first waits BackoffBase, doubling per further failure up to BackoffMax.
 	BackoffAfter int
@@ -93,6 +108,8 @@ type Request struct {
 	// AnyExt ignores the extension in that comparison (an edited photo may
 	// come in another format than the original).
 	AnyExt bool
+	// ExpectSize is the exact size in bytes of the file; 0 disables the check.
+	ExpectSize int64
 }
 
 // Result is a completed download, waiting in the tmp dir.
@@ -123,6 +140,7 @@ type download struct {
 	suggested string
 	received  int64
 	total     int64
+	aborted   bool // given up on by its fetch
 }
 
 type earlyEvent struct {
@@ -150,7 +168,9 @@ type Manager struct {
 	dead     map[string]time.Time   // GUIDs we cancelled: remove their file when Chrome reports the end
 	finished map[string]struct{}    // GUIDs handed to the caller: ignore late events
 	closed   bool
-	failures int // consecutive failed fetches
+	failures int          // consecutive failed fetches
+	activity atomic.Int64 // bumped by every browser event
+	tripErr  error        // a stop page was seen (sign-in, captcha...): everything ends with it
 }
 
 const (
@@ -174,7 +194,13 @@ func New(cfg Config) *Manager {
 		cfg.StartGate = 15 * time.Second
 	}
 	if cfg.MinBytesPerWindow <= 0 {
-		cfg.MinBytesPerWindow = 64 << 10
+		cfg.MinBytesPerWindow = 1 << 20
+	}
+	if cfg.MaxDuration <= 0 {
+		cfg.MaxDuration = 60 * time.Minute
+	}
+	if cfg.PwuQuarantine <= 0 {
+		cfg.PwuQuarantine = 10 * time.Second
 	}
 	if cfg.BackoffAfter <= 0 {
 		cfg.BackoffAfter = 3
@@ -196,6 +222,37 @@ func New(cfg Config) *Manager {
 		finished: map[string]struct{}{},
 	}
 	return m
+}
+
+// Activity counts the browser download events seen so far; a value that stops
+// changing means no bytes are moving.
+func (m *Manager) Activity() int64 { return m.activity.Load() }
+
+// Trip records a stop condition (gperr.ErrSignedOut / ErrBlocked, seen in a
+// navigation of the page): every running and later fetch ends with it. The
+// first error wins.
+func (m *Manager) Trip(err error) {
+	m.mu.Lock()
+	if m.tripErr == nil {
+		m.tripErr = err
+	}
+	all := make([]*download, 0, len(m.pending)+len(m.byGUID))
+	for d := range m.pending {
+		all = append(all, d)
+	}
+	for _, d := range m.byGUID {
+		all = append(all, d)
+	}
+	m.mu.Unlock()
+	for _, d := range all {
+		signal(d)
+	}
+}
+
+func (m *Manager) tripped() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.tripErr
 }
 
 // Slots returns the number of concurrent downloads.
@@ -293,17 +350,32 @@ func (m *Manager) Fetch(ctx context.Context, req Request) (Result, error) {
 		return Result{}, err
 	}
 	pu, _ := url.Parse(req.URL)
+	if err := m.tripped(); err != nil {
+		return Result{}, err
+	}
 	if err := m.backoff(ctx); err != nil {
 		return Result{}, err
 	}
 	m.prune()
+	var d *download
 	if isPwuRequest(pu) {
 		select {
 		case m.pwu <- struct{}{}:
 		case <-ctx.Done():
 			return Result{}, ctx.Err()
 		}
-		defer func() { <-m.pwu }()
+		defer func() {
+			// Aborted before any download was bound to it: a late begin event of
+			// this request could still arrive and be taken for the next one.
+			m.mu.Lock()
+			unbound := d != nil && d.guid == "" && d.aborted
+			m.mu.Unlock()
+			if unbound {
+				time.AfterFunc(m.cfg.PwuQuarantine, func() { <-m.pwu })
+				return
+			}
+			<-m.pwu
+		}()
 	}
 	select {
 	case m.slots <- struct{}{}:
@@ -312,7 +384,8 @@ func (m *Manager) Fetch(ctx context.Context, req Request) (Result, error) {
 	}
 	defer func() { <-m.slots }()
 
-	res, err := m.fetch(ctx, req, isPwuRequest(pu))
+	d = &download{req: req, pwu: isPwuRequest(pu), notify: make(chan struct{}, 1)}
+	res, err := m.fetch(ctx, d)
 	m.mu.Lock()
 	if err == nil {
 		m.failures = 0
@@ -368,7 +441,7 @@ func (m *Manager) startSerialised(ctx context.Context, d *download) error {
 	timer := time.NewTimer(gate)
 	defer timer.Stop()
 	for {
-		if snap, closed := m.snapshot(d); closed || snap.state != statePending {
+		if snap, closed := m.snapshot(d); closed || snap.state != statePending || m.tripped() != nil {
 			return nil
 		}
 		select {
@@ -381,8 +454,8 @@ func (m *Manager) startSerialised(ctx context.Context, d *download) error {
 	}
 }
 
-func (m *Manager) fetch(ctx context.Context, req Request, pwu bool) (Result, error) {
-	d := &download{req: req, pwu: pwu, notify: make(chan struct{}, 1)}
+func (m *Manager) fetch(ctx context.Context, d *download) (Result, error) {
+	req := d.req
 	if err := m.register(d); err != nil {
 		return Result{}, err
 	}
@@ -407,18 +480,28 @@ func (m *Manager) fetch(ctx context.Context, req Request, pwu bool) (Result, err
 	lastReceived := int64(-1)
 	var windowStart time.Time
 	var windowBytes int64
+	maxTimer := time.NewTimer(m.cfg.MaxDuration)
+	defer maxTimer.Stop()
 	for {
 		snap, closed := m.snapshot(d)
 		if closed {
 			m.abort(d)
 			return Result{}, ErrClosed
 		}
+		if terr := m.tripped(); terr != nil {
+			m.abort(d)
+			return Result{}, terr
+		}
 		switch snap.state {
 		case stateCompleted:
 			return m.finish(d, snap)
 		case stateCanceled:
 			m.forget(d, false)
+			low := m.cfg.DiskLow != nil && m.cfg.DiskLow() // before the partial file is removed
 			m.removeFile(snap.guid)
+			if low {
+				return Result{}, fmt.Errorf("%w (%s): the disk is almost full: %w", ErrInterrupted, snap.suggested, syscall.ENOSPC)
+			}
 			return Result{}, fmt.Errorf("%w (%s)", ErrInterrupted, snap.suggested)
 		case stateMismatch:
 			m.abort(d)
@@ -445,6 +528,12 @@ func (m *Manager) fetch(ctx context.Context, req Request, pwu bool) (Result, err
 			m.abort(d)
 			return Result{}, ctx.Err()
 		case <-d.notify:
+		case <-maxTimer.C:
+			if snap2, _ := m.snapshot(d); snap2.state == stateCompleted {
+				return m.finish(d, snap2)
+			}
+			m.abort(d)
+			return Result{}, fmt.Errorf("%w (download exceeded %s)", ErrStalled, m.cfg.MaxDuration)
 		case <-timer.C:
 			if snap2, _ := m.snapshot(d); snap2.state == stateCompleted {
 				return m.finish(d, snap2)
@@ -523,6 +612,11 @@ func (m *Manager) finish(d *download, s snapshot) (Result, error) {
 		_ = os.Remove(path)
 		return Result{}, fmt.Errorf("%w: %d bytes on disk, %d announced", ErrBadFile, st.Size(), s.total)
 	}
+	if want := d.req.ExpectSize; want > 0 && st.Size() != want {
+		m.forget(d, false)
+		_ = os.Remove(path)
+		return Result{}, fmt.Errorf("%w: %d bytes on disk, %d expected", ErrSizeMismatch, st.Size(), want)
+	}
 	m.forget(d, true)
 	return Result{GUID: s.guid, SuggestedFilename: s.suggested, Path: path, Bytes: st.Size()}, nil
 }
@@ -532,6 +626,7 @@ func (m *Manager) finish(d *download, s snapshot) (Result, error) {
 func (m *Manager) abort(d *download) {
 	m.mu.Lock()
 	delete(m.pending, d)
+	d.aborted = true
 	guid := d.guid
 	if guid != "" {
 		delete(m.byGUID, guid)
@@ -603,6 +698,7 @@ func (m *Manager) HandleEvent(ev any) {
 }
 
 func (m *Manager) onBegin(guid, rawURL, suggested string) {
+	m.activity.Add(1)
 	if suggested == "downloads.html" {
 		return // Chrome's own downloads page
 	}
@@ -656,6 +752,7 @@ func (m *Manager) onBegin(guid, rawURL, suggested string) {
 }
 
 func (m *Manager) onProgress(guid string, s state, received, total int64) {
+	m.activity.Add(1)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {

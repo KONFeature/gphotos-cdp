@@ -3,12 +3,14 @@ package dlmgr
 import (
 	"context"
 	"errors"
+	"github.com/spraot/gphotos-cdp/internal/gperr"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -638,4 +640,173 @@ func TestLostClickDoesNotBlockTheOthersForever(t *testing.T) {
 	waitFor(t, "second trigger after the gate", func() bool { return f.triggeredCount() == 2 })
 	_ = chA
 	_ = chB
+}
+
+func fetchReq(f *fakeChrome, ctx context.Context, req Request) <-chan fetchOut {
+	ch := make(chan fetchOut, 1)
+	go func() {
+		r, err := f.m.Fetch(ctx, req)
+		ch <- fetchOut{r, err}
+	}()
+	return ch
+}
+
+func TestExpectSizeIsCheckedOnTheCompletedFile(t *testing.T) {
+	f := newFake(t, Config{})
+	ch := fetchReq(f, context.Background(), Request{URL: urlA, ExpectSize: 5})
+	waitFor(t, "trigger", func() bool { return f.triggeredCount() == 1 })
+	f.write("g1", "four")
+	f.begin("g1", urlA, "a.jpg")
+	f.complete("g1", "four")
+	out := <-ch
+	if !errors.Is(out.err, ErrSizeMismatch) {
+		t.Fatalf("got %v", out.err)
+	}
+	if len(f.tmpFiles()) != 0 {
+		t.Errorf("wrong-size file left behind: %v", f.tmpFiles())
+	}
+
+	ch = fetchReq(f, context.Background(), Request{URL: urlA, ExpectSize: 5})
+	waitFor(t, "trigger", func() bool { return f.triggeredCount() == 2 })
+	f.write("g2", "five!")
+	f.begin("g2", urlA, "a.jpg")
+	f.complete("g2", "five!")
+	if out := <-ch; out.err != nil || out.res.Bytes != 5 {
+		t.Fatalf("%+v", out)
+	}
+}
+
+func TestAbortedPwuSlotIsQuarantined(t *testing.T) {
+	f := newFake(t, Config{Slots: 4, StartTimeout: 60 * time.Millisecond, PwuQuarantine: 400 * time.Millisecond})
+	p1 := "https://lh3.google.com/pwu/TOKENONETOKENONETOKENONE"
+	p2 := "https://lh3.google.com/pwu/TOKENTWOTOKENTWOTOKENTWO"
+	out := <-fetchReq(f, context.Background(), Request{URL: p1}) // never begins
+	if !errors.Is(out.err, ErrStartTimeout) {
+		t.Fatalf("got %v", out.err)
+	}
+	t0 := time.Now()
+	ch := fetchReq(f, context.Background(), Request{URL: p2})
+	time.Sleep(150 * time.Millisecond)
+	if f.triggeredCount() != 1 {
+		t.Fatal("the next pwu request was triggered during the quarantine")
+	}
+	waitFor(t, "second trigger after the quarantine", func() bool { return f.triggeredCount() == 2 })
+	if time.Since(t0) < 350*time.Millisecond {
+		t.Errorf("quarantine too short: %v", time.Since(t0))
+	}
+	<-ch
+
+	// a pwu fetch that did bind a download releases the slot at once
+	f2 := newFake(t, Config{StartTimeout: time.Second, PwuQuarantine: 5 * time.Second})
+	ch = fetchReq(f2, context.Background(), Request{URL: p1})
+	waitFor(t, "trigger", func() bool { return f2.triggeredCount() == 1 })
+	f2.write("g1", "x")
+	f2.begin("g1", "https://lh3.googleusercontent.com/rd-pwu/OTHER=s0-d-U-I", "o.jpg")
+	f2.complete("g1", "x")
+	if out := <-ch; out.err != nil {
+		t.Fatal(out.err)
+	}
+	ch = fetchReq(f2, context.Background(), Request{URL: p2})
+	waitFor(t, "second trigger", func() bool { return f2.triggeredCount() == 2 })
+	f2.m.Close()
+	<-ch
+}
+
+func TestTripEndsRunningAndLaterFetches(t *testing.T) {
+	f := newFake(t, Config{})
+	ch := fetchAsync(f, context.Background(), urlA)
+	waitFor(t, "trigger", func() bool { return f.triggeredCount() == 1 })
+	f.m.Trip(gperr.ErrBlocked)
+	select {
+	case out := <-ch:
+		if !errors.Is(out.err, gperr.ErrBlocked) {
+			t.Fatalf("got %v", out.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("running fetch not woken by the trip")
+	}
+	out := <-fetchAsync(f, context.Background(), urlB)
+	if !errors.Is(out.err, gperr.ErrBlocked) || f.triggeredCount() != 1 {
+		t.Fatalf("later fetch: %v (triggers %d)", out.err, f.triggeredCount())
+	}
+	f.m.Trip(gperr.ErrSignedOut) // the first stop wins
+	if out := <-fetchAsync(f, context.Background(), urlB); !errors.Is(out.err, gperr.ErrBlocked) {
+		t.Fatalf("got %v", out.err)
+	}
+}
+
+func TestNavigationStopClassification(t *testing.T) {
+	stops := map[string]error{
+		"https://accounts.google.com/v3/signin/identifier?x=1": gperr.ErrSignedOut,
+		"https://accounts.google.com/AccountChooser":           gperr.ErrSignedOut,
+		"https://www.google.com/sorry/index?continue=x":        gperr.ErrBlocked,
+		"https://www.google.com/recaptcha/api2/anchor":         gperr.ErrBlocked,
+	}
+	for u, want := range stops {
+		if err := navigationStop(u); !errors.Is(err, want) {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+	for _, u := range []string{
+		"https://accounts.google.com/ServiceLogin?passive=true&continue=x", // the cookie sync of every page load
+		"https://photos.google.com/",
+		"about:blank",
+		"https://lh3.googleusercontent.com/pw/x",
+	} {
+		if err := navigationStop(u); err != nil {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+}
+
+func TestInterruptedWithDiskLowIsReadBeforeTheFileIsRemoved(t *testing.T) {
+	var f *fakeChrome
+	sawFile := false
+	f = newFake(t, Config{DiskLow: func() bool {
+		sawFile = len(f.tmpFiles()) == 1 // the partial file is still there when the disk is read
+		return true
+	}})
+	ch := fetchAsync(f, context.Background(), urlA)
+	waitFor(t, "trigger", func() bool { return f.triggeredCount() == 1 })
+	f.write("g1", "part")
+	f.begin("g1", urlA, "a.jpg")
+	f.progress("g1", browser.DownloadProgressStateCanceled, 4, 100)
+	out := <-ch
+	if !errors.Is(out.err, ErrInterrupted) || !errors.Is(out.err, syscall.ENOSPC) {
+		t.Fatalf("got %v", out.err)
+	}
+	if !sawFile {
+		t.Error("free space was read after the partial file was removed")
+	}
+}
+
+func TestHardCapAndTrickleFloorDefaults(t *testing.T) {
+	m := New(Config{Dir: t.TempDir(), Trigger: func(context.Context, string) error { return nil }})
+	if m.cfg.MinBytesPerWindow != 1<<20 || m.cfg.StallTimeout != 90*time.Second || m.cfg.MaxDuration != 60*time.Minute {
+		t.Errorf("defaults: %+v", m.cfg)
+	}
+	f := newFake(t, Config{MaxDuration: 80 * time.Millisecond, StallTimeout: time.Minute, StartTimeout: time.Minute})
+	ch := fetchAsync(f, context.Background(), urlA)
+	waitFor(t, "trigger", func() bool { return f.triggeredCount() == 1 })
+	f.write("g1", "x")
+	f.begin("g1", urlA, "a.jpg")
+	// bytes keep coming, but the download never ends
+	stop := time.After(2 * time.Second)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	n := 1
+	for {
+		select {
+		case out := <-ch:
+			if !errors.Is(out.err, ErrStalled) {
+				t.Fatalf("got %v", out.err)
+			}
+			return
+		case <-tick.C:
+			n++
+			f.progress("g1", browser.DownloadProgressStateInProgress, n, 1000000)
+		case <-stop:
+			t.Fatal("hard cap not applied")
+		}
+	}
 }
