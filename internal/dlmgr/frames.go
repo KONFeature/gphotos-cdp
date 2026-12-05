@@ -58,10 +58,16 @@ func (w *frameWatcher) handle(ev any) {
 		if e.Frame == nil {
 			return
 		}
-		main := e.Frame.ParentID == ""
-		if main {
+		// The main frame is the one with the tab's target id. A parentless frame
+		// is not enough: an out-of-process iframe (RotateCookiesPage...) is the
+		// root of its own session and may be reported without a parent. Only when
+		// the target id is unknown is the first parentless frame taken as main.
+		main := w.isMain(e.Frame.ID)
+		if !main && e.Frame.ParentID == "" {
 			w.mu.Lock()
-			w.mainID = e.Frame.ID
+			if w.mainID == "" {
+				w.mainID, main = e.Frame.ID, true
+			}
 			w.mu.Unlock()
 		}
 		w.navigation(main, e.Frame.URL)

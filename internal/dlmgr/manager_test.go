@@ -900,7 +900,7 @@ func TestMainFrameNavigationTripsAtOnce(t *testing.T) {
 	if len(f.tripped) != 1 || !errors.Is(f.tripped[0], gperr.ErrSignedOut) || f.confirms != 0 {
 		t.Fatalf("tripped=%v confirms=%d", f.tripped, f.confirms)
 	}
-	// through the event handler: the main frame is known by its id, or by its empty parent
+	// through the event handler: the main frame is known by the tab's target id
 	g := newWatcher(nil)
 	g.w.handle(&page.EventFrameRequestedNavigation{FrameID: "main", URL: "https://accounts.google.com/v3/signin/accountchooser"})
 	g.w.handle(&page.EventFrameRequestedNavigation{FrameID: "child", URL: "https://accounts.google.com/v3/signin/accountchooser"})
@@ -908,8 +908,34 @@ func TestMainFrameNavigationTripsAtOnce(t *testing.T) {
 		t.Fatalf("only the main frame trips without confirmation: %v", g.tripped)
 	}
 	h := newWatcher(nil)
-	h.w.handle(&page.EventFrameNavigated{Frame: &cdp.Frame{ID: "other", URL: "https://www.google.com/sorry/index"}})
+	h.w.handle(&page.EventFrameNavigated{Frame: &cdp.Frame{ID: "main", URL: "https://www.google.com/sorry/index"}})
 	if len(h.tripped) != 1 || !errors.Is(h.tripped[0], gperr.ErrBlocked) {
 		t.Fatalf("committed main-frame sorry page: %v", h.tripped)
+	}
+}
+
+// An out-of-process iframe is the root of its own session: it can be reported
+// without a parent. Only the tab's own frame id makes a frame the main one.
+func TestParentlessIframeIsNotTheMainFrame(t *testing.T) {
+	f := newWatcher(func(context.Context) error { return nil })
+	for _, u := range []string{
+		"https://accounts.google.com/RotateCookiesPage?origin=x",
+		"https://accounts.google.com/v3/signin/identifier?continue=x",
+	} {
+		f.w.handle(&page.EventFrameNavigated{Frame: &cdp.Frame{ID: "oopif", URL: u}})
+	}
+	if len(f.tripped) != 0 || f.confirms != 1 {
+		t.Fatalf("parentless iframe: tripped=%v confirms=%d (want no trip, one confirmation)", f.tripped, f.confirms)
+	}
+	f.w.handle(&page.EventFrameNavigated{Frame: &cdp.Frame{ID: "main", URL: "https://accounts.google.com/v3/signin/accountchooser"}})
+	if len(f.tripped) != 1 || !errors.Is(f.tripped[0], gperr.ErrSignedOut) {
+		t.Fatalf("main frame: tripped=%v", f.tripped)
+	}
+	// unknown target id: the first parentless frame is the main one
+	u := newWatcher(nil)
+	u.w.mainID = ""
+	u.w.handle(&page.EventFrameNavigated{Frame: &cdp.Frame{ID: "top", URL: "https://photos.google.com/"}})
+	if !u.w.isMain("top") || u.w.isMain("other") {
+		t.Fatal("first parentless frame not taken as main when the target id is unknown")
 	}
 }
