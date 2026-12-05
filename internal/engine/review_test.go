@@ -497,7 +497,7 @@ func TestSessionCheckOnStartTimeoutsAndBeforeTheStreakStop(t *testing.T) {
 
 func TestSmallLimitAsksDetailsForFewItems(t *testing.T) {
 	dldir := t.TempDir()
-	_, items := manyItems(30)
+	_, items := manyItems(60)
 	src := newSource(items...)
 	cfg := quietCfg(dldir, src, newDL(t, dldir))
 	cfg.Limit = 3
@@ -507,13 +507,13 @@ func TestSmallLimitAsksDetailsForFewItems(t *testing.T) {
 	if len(src.detailsKeys) == 0 || len(src.detailsKeys[0]) > 3 {
 		t.Errorf("details calls: %v", src.detailsKeys)
 	}
-	// unlimited runs batch ~20 per request
+	// unlimited runs batch ~50 per request
 	dldir2 := t.TempDir()
 	src2 := newSource(items...)
 	if _, err := Run(context.Background(), quietCfg(dldir2, src2, newDL(t, dldir2))); err != nil {
 		t.Fatal(err)
 	}
-	if len(src2.detailsKeys) != 2 || len(src2.detailsKeys[0]) != 20 {
+	if len(src2.detailsKeys) != 2 || len(src2.detailsKeys[0]) != 50 {
 		t.Errorf("details calls: %v", src2.detailsKeys)
 	}
 }
@@ -542,5 +542,32 @@ func TestFormatFailedLine(t *testing.T) {
 	want := "AF1QipTEST0001\t2026-01-02T02:04:05Z\tboom with tabs and lines\n"
 	if got != want {
 		t.Errorf("%q != %q", got, want)
+	}
+}
+
+func TestTargetResolveRunsInTheWorkerRightBeforeTheDownload(t *testing.T) {
+	dldir := t.TempDir()
+	k := ids(2)
+	src := newSource(day(k[0], 2), day(k[1], 1))
+	var resolved atomic.Int32
+	src.targets = func(it Item) []Target {
+		return []Target{{FileName: it.FileName, IsVideo: true, Resolve: func(context.Context) (string, error) {
+			resolved.Add(1)
+			if it.Key == k[1] {
+				return "", errors.New("pLFTfd refused")
+			}
+			return dlURL(it.Key), nil
+		}}}
+	}
+	if len(src.targetCalls) != 0 {
+		t.Fatal("setup")
+	}
+	dl := newDL(t, dldir)
+	sum, err := Run(context.Background(), quietCfg(dldir, src, dl))
+	if err != nil || sum.Downloaded != 1 || sum.Failed != 1 || resolved.Load() != 2 {
+		t.Fatalf("%v %+v resolved=%d", err, sum, resolved.Load())
+	}
+	if !exists(filepath.Join(dldir, k[0], k[0]+".jpg")) || exists(filepath.Join(dldir, k[1])) {
+		t.Error("wrong files")
 	}
 }

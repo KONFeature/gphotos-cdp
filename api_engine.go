@@ -15,6 +15,9 @@ import (
 	"github.com/spraot/gphotos-cdp/internal/dlmgr"
 	"github.com/spraot/gphotos-cdp/internal/engine"
 	"github.com/spraot/gphotos-cdp/internal/gperr"
+	"github.com/spraot/gphotos-cdp/internal/gpweb"
+	gpwebcdp "github.com/spraot/gphotos-cdp/internal/gpweb/cdp"
+	"github.com/spraot/gphotos-cdp/internal/websource"
 )
 
 const (
@@ -31,10 +34,27 @@ const (
 // engine.
 var errAPIUnavailable = errors.New("api engine unavailable")
 
+// forceDriftEnv, when set, makes the first listing page of the api engine fail
+// as schema drift. It exists to exercise the fallback to the DOM engine.
+const forceDriftEnv = "GPHOTOS_CDP_FORCE_DRIFT"
+
 // webSourceFactory builds the engine.Source over the signed-in photos.google.com
-// page of ctx (internal/gpweb). It is nil until that package is integrated, in
-// which case the api engine reports itself unavailable.
-var webSourceFactory func(ctx context.Context) (engine.Source, error)
+// tab of ctx (internal/gpweb). A nil factory makes the api engine report itself
+// unavailable.
+var webSourceFactory = func(ctx context.Context) (engine.Source, error) {
+	var src engine.Source = websource.New(gpweb.New(&gpwebcdp.PageFetch{Ctx: ctx}))
+	if os.Getenv(forceDriftEnv) != "" {
+		src = driftSource{src}
+	}
+	return src, nil
+}
+
+// driftSource fails every listing page like a changed response layout would.
+type driftSource struct{ engine.Source }
+
+func (driftSource) ListPage(context.Context, string, time.Time, time.Time) ([]engine.Item, string, error) {
+	return nil, "", fmt.Errorf("%w: forced by %s", gperr.ErrSchemaDrift, forceDriftEnv)
+}
 
 // apiWorkers resolves -workers for the api engine: its default is 4, and an
 // explicit value is clamped to 1..8.
@@ -76,7 +96,7 @@ func (s *Session) runAPIEngine(ctx, startupCtx context.Context, workers int) (en
 	if webSourceFactory == nil {
 		return sum, fmt.Errorf("%w: no web source is built into this binary", errAPIUnavailable)
 	}
-	src, err := webSourceFactory(startupCtx)
+	src, err := webSourceFactory(ctx)
 	if err != nil {
 		if errors.Is(err, gperr.ErrSignedOut) || errors.Is(err, gperr.ErrBlocked) {
 			return sum, err

@@ -1,0 +1,204 @@
+package websource
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/spraot/gphotos-cdp/internal/engine"
+	"github.com/spraot/gphotos-cdp/internal/gperr"
+	"github.com/spraot/gphotos-cdp/internal/gpweb"
+)
+
+// fakeTransport answers batchexecute requests with synthetic payloads (invented
+// keys and names).
+type fakeTransport struct {
+	status   int
+	rpcs     []string
+	videoReq int
+	timeline []any // payload of lcxiM
+}
+
+func (f *fakeTransport) Session(context.Context) (gpweb.Session, error) {
+	return gpweb.Session{PathPrefix: "/_/PhotosUi/", SourcePath: "/", FSID: "sid", BL: "bl", At: "at", HL: "fr"}, nil
+}
+
+func (f *fakeTransport) Post(_ context.Context, _, body string) (int, string, error) {
+	if f.status != 0 {
+		return f.status, "", nil
+	}
+	vals, _ := url.ParseQuery(strings.TrimSuffix(body, "&"))
+	var freq [][][]any
+	if err := json.Unmarshal([]byte(vals.Get("f.req")), &freq); err != nil {
+		return 0, "", err
+	}
+	var entries []any
+	for _, c := range freq[0] {
+		rpc, id, data := c[0].(string), c[3].(string), c[1].(string)
+		f.rpcs = append(f.rpcs, rpc)
+		var payload any
+		switch rpc {
+		case gpweb.RPCTimeline:
+			payload = f.timeline
+		case gpweb.RPCDetails:
+			var k []string
+			_ = json.Unmarshal([]byte(data), &k)
+			d := make([]any, 33)
+			d[0], d[1], d[2], d[3], d[4], d[5] = k[0], "cap", "IMG_"+k[0]+".jpg", 1.7e12, 3.6e6, 100.0
+			d[23] = []any{"Make", "Model"}
+			payload = []any{d}
+		case gpweb.RPCItemInfo:
+			var k []any
+			_ = json.Unmarshal([]byte(data), &k)
+			key := k[0].(string)
+			thumb := []any{"https://photos.example/" + key, 1.0, 1.0, nil, nil}
+			if strings.Contains(key, "EDITED") {
+				thumb[4] = []any{[]any{1.0, 1.0}}
+			}
+			item := make([]any, 16)
+			item[0], item[1], item[13], item[15] = key, thumb, false, map[string]any{"163238866": []any{false}}
+			p := make([]any, 14)
+			p[0], p[1], p[7] = item, "https://lh3.googleusercontent.com/pw/"+key+"=s0-d-I", "https://lh3.google.com/pwu/ORIG"+key
+			payload = p
+		case gpweb.RPCVideoURL:
+			f.videoReq++
+			payload = []any{"https://video-downloads.googleusercontent.com/ADGPM2TEST"}
+		}
+		inner, _ := json.Marshal(payload)
+		entries = append(entries, []any{"wrb.fr", rpc, string(inner), nil, nil, nil, id})
+	}
+	line, _ := json.Marshal(entries)
+	return 200, ")]}'\n\n" + fmt.Sprint(len(line)) + "\n" + string(line) + "\n", nil
+}
+
+func newSource(f *fakeTransport) *Source {
+	c := gpweb.New(f)
+	c.MinInterval = 0
+	return New(c)
+}
+
+func listRow(key string, ms int64) []any {
+	ext := map[string]any{"15": 1.0, "163238866": []any{false}}
+	return []any{key, []any{"https://photos.example/" + key, 4000.0, 3000.0, nil, nil, nil, nil, nil, []any{1.0}, []any{12345678.0}},
+		float64(ms), "dedup-" + key, 3600000.0, float64(ms + 1000), nil, []any{[]any{1.0}}, 2.0, ext}
+}
+
+func TestCursorRoundTrip(t *testing.T) {
+	for _, c := range []gpweb.Cursor{{}, {PageID: "a|b|c", BeforeMs: 123}, {PageID: "x", BeforeMs: -5}} {
+		got, err := decodeCursor(encodeCursor(c))
+		if err != nil || got != c {
+			t.Errorf("%+v -> %+v, %v", c, got, err)
+		}
+	}
+	for _, bad := range []string{"nopipe", "xx|page"} {
+		if _, err := decodeCursor(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestMapErr(t *testing.T) {
+	if !errors.Is(mapErr(gpweb.ErrSignedOut, false), gperr.ErrSignedOut) {
+		t.Error("signed out")
+	}
+	if !errors.Is(mapErr(&gpweb.ErrBlocked{Status: 429}, false), gperr.ErrBlocked) {
+		t.Error("blocked")
+	}
+	schema := &gpweb.SchemaError{RPC: "x", Path: "[0]", Want: "y"}
+	if !errors.Is(mapErr(schema, true), gperr.ErrSchemaDrift) {
+		t.Error("global shape error must be drift")
+	}
+	if errors.Is(mapErr(schema, false), gperr.ErrSchemaDrift) {
+		t.Error("an item-level shape error must not end the run")
+	}
+	if mapErr(nil, true) != nil {
+		t.Error("nil")
+	}
+}
+
+func TestListPageConvertsItemsAndLeavesBoundsToTheEngine(t *testing.T) {
+	// 2023-11-14 22:13:20 UTC: far older than the bound below; gpweb must not drop it.
+	f := &fakeTransport{timeline: []any{[]any{listRow("AF1QipTEST0001", 1700000000000)}, nil, "1700000000000"}}
+	s := newSource(f)
+	items, next, err := s.ListPage(context.Background(), "", time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), time.Time{})
+	if err != nil || next != "" || len(items) != 1 {
+		t.Fatalf("%+v %q %v", items, next, err)
+	}
+	it := items[0]
+	if it.Key != "AF1QipTEST0001" || it.DedupKey != "dedup-AF1QipTEST0001" || it.CaptureMs != 1700000000000 ||
+		it.TZOffsetMs != 3600000 || !it.HasTZOffset || it.Width != 4000 {
+		t.Errorf("%+v", it)
+	}
+}
+
+func TestListPageShapeErrorIsDrift(t *testing.T) {
+	bad := listRow("AF1QipTEST0001", 1700000000000)
+	bad[2] = "no"
+	s := newSource(&fakeTransport{timeline: []any{[]any{bad}, nil, "1"}})
+	if _, _, err := s.ListPage(context.Background(), "", time.Time{}, time.Time{}); !errors.Is(err, gperr.ErrSchemaDrift) {
+		t.Errorf("%v", err)
+	}
+}
+
+func TestBlockedStatusStopsTheRun(t *testing.T) {
+	s := newSource(&fakeTransport{status: 403})
+	_, _, err := s.ListPage(context.Background(), "", time.Time{}, time.Time{})
+	if !errors.Is(err, gperr.ErrBlocked) {
+		t.Errorf("%v", err)
+	}
+}
+
+func TestDetailsMapping(t *testing.T) {
+	s := newSource(&fakeTransport{})
+	m, err := s.Details(context.Background(), []string{"AF1QipTEST0001"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := m["AF1QipTEST0001"]
+	if d.FileName != "IMG_AF1QipTEST0001.jpg" || d.Size != 100 || d.Caption != "cap" || d.Camera != "Make Model" {
+		t.Errorf("%+v", d)
+	}
+}
+
+func TestDownloadTargetsPlainEditedVideo(t *testing.T) {
+	f := &fakeTransport{}
+	s := newSource(f)
+	items := []engine.Item{
+		{Key: "AF1QipTESTplain", FileName: "a.jpg"},
+		{Key: "AF1QipTESTEDITED", FileName: "b.jpg"},
+		{Key: "AF1QipTESTvideo", FileName: "c.mp4", IsVideo: true},
+	}
+	got, err := s.DownloadTargets(context.Background(), items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.videoReq != 0 {
+		t.Error("the video URL must be asked for lazily")
+	}
+	if p := got["AF1QipTESTplain"]; len(p) != 1 || p[0].IsEdited || p[0].IsOriginal || p[0].FileName != "a.jpg" || !strings.HasSuffix(p[0].URL, "=s0-d-I") {
+		t.Errorf("plain %+v", p)
+	}
+	e := got["AF1QipTESTEDITED"]
+	if len(e) != 2 || !e[0].IsEdited || e[0].FileName != "b.jpg" || !e[1].IsOriginal || e[1].FileName != "b.jpg" ||
+		!strings.HasPrefix(e[1].URL, "https://lh3.google.com/pwu/") {
+		t.Errorf("edited %+v", e)
+	}
+	v := got["AF1QipTESTvideo"]
+	if len(v) != 1 || !v[0].IsVideo || v[0].URL != "" || v[0].Resolve == nil || v[0].FileName != "c.mp4" {
+		t.Fatalf("video %+v", v)
+	}
+	u, err := v[0].Resolve(context.Background())
+	if err != nil || u != "https://video-downloads.googleusercontent.com/ADGPM2TEST?authuser=0" || f.videoReq != 1 {
+		t.Errorf("%q %v", u, err)
+	}
+	for _, r := range f.rpcs {
+		if r != gpweb.RPCItemInfo && r != gpweb.RPCVideoURL {
+			t.Errorf("unexpected rpc %s", r)
+		}
+	}
+}

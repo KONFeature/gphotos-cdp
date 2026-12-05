@@ -83,6 +83,10 @@ type Target struct {
 	IsOriginal bool // the original of an edited item: saved as <name>_original.<ext>
 	IsEdited   bool // the edited version of an edited item (its extension may differ)
 	IsVideo    bool
+	// Resolve, when URL is empty, returns the URL at the last moment: the
+	// worker calls it right before the download (video URLs are short-lived and
+	// cost one paced request each).
+	Resolve func(ctx context.Context) (string, error)
 }
 
 // Album is an album as listed by Source.Albums.
@@ -105,10 +109,10 @@ type Source interface {
 	// already widened by 14 h to cover every time zone; the engine filters
 	// exactly. The listing includes archived items and fills DedupKey.
 	ListPage(ctx context.Context, cursor string, from, to time.Time) (items []Item, next string, err error)
-	// Details returns file name, size, camera, caption... for up to ~20 keys at
+	// Details returns file name, size, camera, caption... for up to ~50 keys at
 	// once. A key missing from the result is treated as an item failure.
 	Details(ctx context.Context, keys []string) (map[string]Details, error)
-	// DownloadTargets returns, for each item (details merged, ~20 at a time),
+	// DownloadTargets returns, for each item (details merged, ~50 at a time),
 	// what to fetch: one target, or two for an edited photo (the edit, then
 	// the original). Video URLs are short-lived: the engine asks again for
 	// items whose targets got old before their turn.

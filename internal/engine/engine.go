@@ -25,7 +25,7 @@ import (
 
 const (
 	originalSuffix = "_original"
-	detailsChunk   = 20
+	detailsChunk   = 50
 	maxWorkers     = 8
 
 	defaultTargetsMaxAge = 2 * time.Minute
@@ -424,7 +424,7 @@ func (e *engine) download(ctx context.Context, missing []Item) error {
 	return ctx.Err()
 }
 
-// feed resolves details and download targets chunk by chunk (about 20 items
+// feed resolves details and download targets chunk by chunk (about 50 items
 // per request) and hands items to the workers. With -n the chunks never reach
 // further than the places still open.
 func (e *engine) feed(ctx context.Context, missing []Item, b *budget, jobs chan<- job) {
@@ -593,7 +593,16 @@ func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
 			return 0, errors.New("no download target for the item")
 		}
 	}
-	for _, t := range targets {
+	targets = append([]Target(nil), targets...)
+	for i := range targets {
+		if targets[i].URL == "" && targets[i].Resolve != nil {
+			u, err := targets[i].Resolve(ctx)
+			if err != nil {
+				return 0, fmt.Errorf("download url: %w", err)
+			}
+			targets[i].URL = u
+		}
+		t := targets[i]
 		if err := dlmgr.ValidateDownloadURL(t.URL); err != nil {
 			return 0, err
 		}
