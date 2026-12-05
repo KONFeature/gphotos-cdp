@@ -32,9 +32,14 @@ back to the per-item `dom` engine for the whole run if the api cannot be used.
 
 - Files, mtimes and `<id>/` folders are the same as the dom engine's. Metadata goes to
   `<dldir>/.meta/<id>.json` (`-sidecars=false` to disable).
-- Failed items are skipped and listed in `<dldir>/.failed`; the run stops after
-  `-maxfailures` consecutive failures. `-n`, `-from`, `-to` and `-album` work.
-- `-list` and `-albums` print JSON lines (items / albums) and download nothing.
+- Failed items are skipped and listed in `<dldir>/.failed` (same format and rules as
+  the dom engine); the run stops after `-maxfailures` consecutive failures.
+  `-n`, `-from`, `-to` (both inclusive) and `-album` work. `-album` lists the whole
+  library first: album item keys are album-scoped and are joined to library ids by
+  their dedup key.
+- `-list` and `-albums` print JSON lines (items / albums) and download nothing. Items
+  carry `dedup_key`; `-list -album KEY -resolve` also lists the library (slow) and adds
+  `library_id` to the album items found in it.
 - `-removed` writes `<dldir>/.removed` (ids no longer in the library) after a complete
   library listing. Nothing is ever deleted.
 
