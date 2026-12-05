@@ -5,8 +5,8 @@ through Chrome's download manager. Everything here was observed on a signed-in p
 December 2026 and is **not a public API**: ids and index paths can change without notice (see "Schema
 drift"). No personal data appears in this document; keys, tokens and URLs are placeholders.
 
-The implementation is `internal/gpweb` (core, no browser dependency), `internal/gpweb/cdp` (transport:
-`fetch()` inside the page) and `cmd/gplab` (lab harness and proof of concept).
+The implementation is `internal/gpweb` (core, no browser dependency) and `internal/gpweb/cdp` (transport:
+`fetch()` inside the page).
 
 ## Ground rules
 
@@ -16,8 +16,15 @@ The implementation is `internal/gpweb` (core, no browser dependency), `internal/
 - Read-only. Every RPC id has to be on the allowlist below; `BuildRequest` refuses everything else, and a
   few ids are accepted only with one exact payload shape.
 - Pace: at most about 2 requests/s (`Client.MinInterval`, 500 ms, global), at most 8 parallel downloads.
-  HTTP 401/403/429 from the endpoint is `ErrBlocked`: stop, never retry. The main frame on
-  accounts.google.com (sign-in, account chooser, verification) is `ErrSignedOut`: report "login failed".
+  HTTP 401/403/429 from the endpoint is `ErrBlocked`: stop the run at once, never retry, no backoff (a 429 is
+  not waited out). A captcha, `www.google.com/sorry/` or "unusual traffic" page is `ErrBlocked` too. The main
+  frame on accounts.google.com (sign-in, account chooser, challenge, verification) is `ErrSignedOut`: report
+  "login failed". One classifier (`gperr.ClassifyPage`) is used by the transport (before every request), the
+  download clicks, the session checks and the frame navigation watcher. A response that is not a
+  batchexecute answer is first checked against the page, and is a schema error only when the page is fine.
+  After an HTTP 400 (or an unreadable answer) the session values are read once more; a second failure stops.
+- The transport refuses anything that is not a same-origin `/_/<App>/data/batchexecute?` POST whose calls are
+  all on the allowlist with an allowed payload (`gpweb.CheckRequest`), and bounds each request to 60 s.
   A passive `accounts.google.com/ServiceLogin?passive=true&continue=.../generate_204` sub-request on every
   page load is a normal cookie refresh and is not a stop condition.
 
@@ -70,12 +77,12 @@ during the named read-only UI action.
 |---|---|---|---|
 | `lcxiM` | List items by capture time, newest first | `[pageId\|null, cursorMs\|null, 500, null, 1, 1]` | The page sends it when a photo is opened (`[null,<ms>,50,null,1,1,<ms>,null,null,1]`); public clients name it the library listing |
 | `fDcn4b` | Item details (file name, size, camera, caption) | `[key]` | Page sends it on photo open / info panel |
-| `VrseUb` | Item info: download URLs, edit state, archived | `[key, null, null, 1]` | Page sends it on photo open |
+| `VrseUb` | Item info: download URLs, edit state, archived | exactly `[key, null, null, 1]` or, inside an album, `[key, albumKey, null, 1, null, null, null, [1]]` | Page sends it on photo open (the album shape when the photo is opened from an album) |
 | `Z5xsfc` | List albums (own and shared by link) | `[pageId\|null,null,null,null,1,null,null,100,[2],5]` | Page sends it on the Albums page |
 | `snAcKc` | Album items, paged | `[albumKey, pageId\|null, null, null]` | Page sends it when an album is opened |
 | `pLFTfd` | Download URL of a video | exactly `[["<key>"]]` | The page sends it on every video Download click (the stock engine already causes it); returns only a URL |
 | `EzkLib` | List by upload date | exactly `["", [[4,"ra",0,0]], pageId\|null]` | Public clients name it a list; the same id also serves search/favourites, so only this payload is accepted |
-| `EWgK9e` | Bulk file name/size per public clients | unknown shape | On the list, never used: every payload tried returned an error, `fDcn4b` replaces it |
+| `EWgK9e` | Bulk file name/size per public clients | unknown shape | Not on the allowlist: every payload tried returned an error, `fDcn4b` replaces it |
 
 Never call: trash and locked-folder lists (`zy0IHe`, `nMFwOc`), the prepared-archive flow (`yCLA7`, `dnv2s`,
 which creates server-side state), and any id used by the web app or public clients for trash, restore,
@@ -86,7 +93,7 @@ archive, favourite, album add/remove/create, share or edit. Other ids seen durin
 
 `lcxiM` page: payload `[pageId, cursorMs, pageSize, null, 1, 1]`. First page: both `null`. Response
 `[0]` rows, `[1]` next page id (absent at the end), `[2]` timestamp of the last row (string of ms).
-Next page: `[resp[1], Number(resp[2]) - 1, pageSize, null, 1, 1]`. Rows are in descending capture time.
+Next page: `[resp[1], Number(resp[2]), pageSize, null, 1, 1]` (the last timestamp itself: items sharing that millisecond come again and are dropped by key; minus one would lose them). Rows are in descending capture time.
 A page of 500 rows is about 300 KB and takes about 1 s. The server walks by cursor only; date bounds
 (`-from`) are applied client-side on the row timestamp, and the walk stops when a page ends before the
 bound. The library id of a row (`[0]`) **equals the id in `/photo/<id>`** (the first grid items equal the
@@ -112,7 +119,7 @@ Row layout (`[0]` of the payload; the last element is an object keyed by field n
 | `{129168200}` | geo: `[1][0]` = `[lat, lng]` scaled by 1e7 (inferred from digit counts, not compared with the UI) |
 | `{83148624}` | seen on Google-made creations (collage, pop-out); not interpreted |
 
-The mtime of the stock mirror is the capture instant `[2]` with the seconds zeroed (seconds can be kept).
+The mtime of the stock mirror is the capture instant `[2]` with the seconds zeroed; the api engine sets the instant, seconds kept.
 The listing has **no file name, no size and no edited flag**: those need `fDcn4b` / `VrseUb`.
 
 ## Details and item info

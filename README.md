@@ -30,11 +30,15 @@ with the download directory and downloads the missing originals through Chrome's
 download manager, `-workers` (default 4, max 8) at a time. `auto` uses it and falls
 back to the per-item `dom` engine for the whole run if the api cannot be used.
 
-- Files, mtimes and `<id>/` folders are the same as the dom engine's. Metadata goes to
+- Files and `<id>/` folders are the same as the dom engine's. The mtime is the capture
+  instant, seconds kept (the dom engine reads the date shown in the UI with its GMT label:
+  the same instant, seconds zeroed). Metadata goes to
   `<dldir>/.meta/<id>.json` (`-sidecars=false` to disable).
 - Failed items are skipped and listed in `<dldir>/.failed` (same format and rules as
   the dom engine); the run stops after `-maxfailures` consecutive failures.
-  `-n`, `-from`, `-to` (both inclusive) and `-album` work. `-album` lists the whole
+  `-n`, `-from`, `-to` (both inclusive) and `-album` work. `-from` and `-to` are
+  wall-clock dates of the photo (as shown in the app); the listing is asked for a window
+  widened by 14 h on each side to cover every time zone, and filtered exactly afterwards. `-album` lists the whole
   library first: album item keys are album-scoped and are joined to library ids by
   their dedup key. Items of a shared album that are not in your library (other
   people's photos) cannot be fetched by the api engine: videos are saved under their
@@ -58,7 +62,18 @@ Failures and limits
   the limit below.
 - `-maxfailures N` (default 5): stop with an error after N consecutive failed items.
   Items whose page did not load have a limit of 4*N. A lost browser, a signed-out
-  session or a full disk always stop the run.
+  session or a full disk always stop the run. For the api engine, items that were
+  already in `.failed` count towards their own streak, which stops the run at 4*N, so
+  a night where Google refuses everything still ends; known-permanent errors (a zip
+  download, an album photo outside the library) count in neither. An HTTP 429 (or
+  401/403) from the web endpoint, or a captcha, "unusual traffic" or sign-in page,
+  stops the run at once: no retry and no backoff. The api engine also stops when
+  nothing moved for 20 minutes.
+- On a fatal error the api engine writes only `error.png`; the dom engine also writes
+  `error.html` with all scripts and hidden inputs stripped. Both files are mode 0600.
+- With `-headless` and no `GPHOTOS_EMAIL`, any accounts.google.com page during login
+  fails at once with "login failed". Each chooser, email or password step runs at
+  most once, and the whole login is bounded by 2 minutes.
 - `-n N`: stop cleanly (exit code 0) after N new items were downloaded. An edited item
   that also has an `_original` file counts once.
 
