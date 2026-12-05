@@ -86,6 +86,7 @@ type Target struct {
 	IsOriginal bool // the original of an edited item: saved as <name>_original.<ext>
 	IsEdited   bool // the edited version of an edited item (its extension may differ)
 	IsVideo    bool
+	Archived   bool // the item is archived (set on every target of the item)
 	// Resolve, when URL is empty, returns the URL at the last moment: the
 	// worker calls it right before the download (video URLs are short-lived and
 	// cost one paced request each).

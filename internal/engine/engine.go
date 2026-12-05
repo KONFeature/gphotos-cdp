@@ -49,6 +49,9 @@ type Config struct {
 	MaxFailures int // consecutive item failures that end the run; 0 = no cap
 	Sidecars    bool
 	Removed     bool // write .removed after a complete library listing
+	// IncludeArchived also downloads archived items. By default they are
+	// skipped, as the stock tool never saw them (it reads the main grid).
+	IncludeArchived bool
 
 	// TargetsMaxAge: download targets older than this are asked for again
 	// before use (video URLs are short-lived). Default 2 minutes.
@@ -70,15 +73,16 @@ type Config struct {
 
 // Summary is the outcome of a run.
 type Summary struct {
-	Listed      int // items in range
-	New         int // of which not on disk yet (capped by Limit)
-	Downloaded  int
-	Skipped     int // already on disk
-	Failed      int
-	AlbumOnly   int // album items not in the library, saved under their album-scoped key
-	Bytes       int64
-	Wall        time.Duration
-	ListingDone bool // the listing finished without error (downloads may still have failed)
+	Listed          int // items in range
+	New             int // of which not on disk yet (capped by Limit)
+	Downloaded      int
+	Skipped         int // already on disk
+	Failed          int
+	SkippedArchived int // archived items left alone (see Config.IncludeArchived)
+	AlbumOnly       int // album items not in the library, saved under their album-scoped key
+	Bytes           int64
+	Wall            time.Duration
+	ListingDone     bool // the listing finished without error (downloads may still have failed)
 }
 
 // Run lists, diffs and downloads. Item errors are recorded in .failed and
@@ -112,7 +116,7 @@ func Run(ctx context.Context, cfg Config) (sum Summary, err error) {
 		sum = e.summary()
 		sum.Wall = time.Since(e.start)
 		e.log.Info().Int("listed", sum.Listed).Int("new", sum.New).Int("downloaded", sum.Downloaded).
-			Int("skipped", sum.Skipped).Int("failed", sum.Failed).Int64("bytes", sum.Bytes).
+			Int("skipped", sum.Skipped).Int("skipped_archived", sum.SkippedArchived).Int("failed", sum.Failed).Int64("bytes", sum.Bytes).
 			Dur("wall", sum.Wall.Round(time.Millisecond)).Msg("summary")
 	}()
 	return sum, e.run(ctx)
@@ -129,6 +133,7 @@ type engine struct {
 	listed, newItems, skipped atomic.Int64
 	downloaded, failed        atomic.Int64
 	albumOnly                 atomic.Int64
+	skippedArchived           atomic.Int64
 	bytes                     atomic.Int64
 	listingDone               atomic.Bool
 	dlStart                   atomic.Int64 // unix nano when the download phase began
@@ -139,7 +144,7 @@ type engine struct {
 func (e *engine) summary() Summary {
 	return Summary{
 		Listed: int(e.listed.Load()), New: int(e.newItems.Load()), Downloaded: int(e.downloaded.Load()),
-		Skipped: int(e.skipped.Load()), Failed: int(e.failed.Load()), AlbumOnly: int(e.albumOnly.Load()),
+		Skipped: int(e.skipped.Load()), Failed: int(e.failed.Load()), AlbumOnly: int(e.albumOnly.Load()), SkippedArchived: int(e.skippedArchived.Load()),
 		Bytes: e.bytes.Load(), ListingDone: e.listingDone.Load(),
 	}
 }
@@ -437,6 +442,12 @@ func (e *engine) feed(ctx context.Context, missing []Item, b *budget, jobs chan<
 		chunk := append([]Item(nil), missing[i:min(i+n, len(missing))]...)
 		i += len(chunk)
 		for _, j := range e.resolveChunk(ctx, chunk) {
+			if j.err == nil && j.item.Archived && !e.cfg.IncludeArchived {
+				// The stock tool reads the main grid, which hides archived items.
+				e.skippedArchived.Add(1)
+				e.toDo.Add(-1)
+				continue
+			}
 			if !b.acquire() {
 				return
 			}
@@ -525,6 +536,11 @@ func (e *engine) resolveBatch(ctx context.Context, chunk []Item) []job {
 	for _, i := range readyIdx {
 		jobs[i].targets = targets[jobs[i].item.Key]
 		jobs[i].resolvedAt = now
+		for _, t := range jobs[i].targets {
+			if t.Archived {
+				jobs[i].item.Archived = true
+			}
+		}
 	}
 	return jobs
 }

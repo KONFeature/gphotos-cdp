@@ -129,19 +129,20 @@ func (s *Session) runAPIEngine(ctx, startupCtx context.Context, workers int) (en
 	defer mgr.Close()
 
 	return engine.Run(ctx, engine.Config{
-		DownloadDir:  s.downloadDir,
-		Source:       src,
-		Downloader:   mgr,
-		Album:        *albumIdFlag,
-		From:         fromDate,
-		To:           toDate,
-		Limit:        *nItemsFlag,
-		Workers:      workers,
-		MaxFailures:  *maxFailuresFlag,
-		Sidecars:     *sidecarsFlag,
-		Removed:      *removedFlag,
-		CheckSession: sessionCheck,
-		Logger:       log.Logger,
+		DownloadDir:     s.downloadDir,
+		Source:          src,
+		Downloader:      mgr,
+		Album:           *albumIdFlag,
+		From:            fromDate,
+		To:              toDate,
+		Limit:           *nItemsFlag,
+		Workers:         workers,
+		MaxFailures:     *maxFailuresFlag,
+		Sidecars:        *sidecarsFlag,
+		Removed:         *removedFlag,
+		IncludeArchived: *archivedFlag,
+		CheckSession:    sessionCheck,
+		Logger:          log.Logger,
 	})
 }
 

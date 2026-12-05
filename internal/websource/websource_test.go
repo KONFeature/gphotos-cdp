@@ -63,7 +63,7 @@ func (f *fakeTransport) Post(_ context.Context, _, body string) (int, string, er
 				thumb[4] = []any{[]any{1.0, 1.0}}
 			}
 			item := make([]any, 16)
-			item[0], item[1], item[13], item[15] = key, thumb, false, map[string]any{"163238866": []any{false}}
+			item[0], item[1], item[13], item[15] = key, thumb, strings.Contains(key, "ARCHIVED"), map[string]any{"163238866": []any{false}}
 			p := make([]any, 14)
 			p[0], p[1], p[7] = item, "https://lh3.googleusercontent.com/pw/"+key+"=s0-d-I", "https://lh3.google.com/pwu/ORIG"+key
 			payload = p
@@ -223,5 +223,32 @@ func TestAlbumOnlyPhotosAreLookedUpInTheAlbumContext(t *testing.T) {
 		if strings.Contains(p, "AF1QipTESTscoped") && !strings.Contains(p, `"AF1QipTESTalbum1"`) {
 			t.Errorf("album context missing: %s", p)
 		}
+	}
+}
+
+func TestArchivedFlagReachesEveryTarget(t *testing.T) {
+	f := &fakeTransport{}
+	s := newSource(f)
+	items := []engine.Item{
+		{Key: "AF1QipTESTARCHIVEDedited", FileName: "a.jpg"},
+		{Key: "AF1QipTESTplain", FileName: "b.jpg"},
+		{Key: "AF1QipTESTARCHIVEDvideo", FileName: "c.mp4", IsVideo: true},
+	}
+	got, err := s.DownloadTargets(context.Background(), items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tg := range got["AF1QipTESTARCHIVEDvideo"] {
+		if !tg.Archived {
+			t.Error("archived video not flagged")
+		}
+	}
+	for _, tg := range got["AF1QipTESTplain"] {
+		if tg.Archived {
+			t.Error("plain item flagged")
+		}
+	}
+	if len(got["AF1QipTESTARCHIVEDedited"]) != 1 || !got["AF1QipTESTARCHIVEDedited"][0].Archived {
+		t.Errorf("%+v", got["AF1QipTESTARCHIVEDedited"])
 	}
 }

@@ -352,12 +352,18 @@ func (m *Manager) backoff(ctx context.Context) error {
 func (m *Manager) startSerialised(ctx context.Context, d *download) error {
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
+	t0 := time.Now()
 	tctx, cancel := context.WithTimeout(ctx, m.cfg.StartTimeout)
 	err := m.cfg.Trigger(tctx, d.req.URL)
 	cancel()
 	if err != nil {
 		return err
 	}
+	triggered := time.Since(t0)
+	defer func() {
+		m.cfg.Logger.Debug().Dur("trigger", triggered.Round(time.Millisecond)).Dur("start", time.Since(t0).Round(time.Millisecond)).
+			Str("url", redact(d.req.URL)).Msg("download start")
+	}()
 	gate := min(m.cfg.StartGate, m.cfg.StartTimeout)
 	timer := time.NewTimer(gate)
 	defer timer.Stop()

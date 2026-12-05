@@ -615,3 +615,45 @@ func TestOneBadItemDoesNotFailItsBatch(t *testing.T) {
 		t.Errorf(".failed: %v", lines)
 	}
 }
+
+func TestArchivedItemsAreSkippedUnlessAsked(t *testing.T) {
+	k := ids(4)
+	mk := func() *fakeSource {
+		src := newSource(day(k[0], 4), day(k[1], 3), day(k[2], 2), day(k[3], 1))
+		src.targets = func(it Item) []Target {
+			return []Target{{URL: dlURL(it.Key), FileName: it.FileName, Archived: it.Key == k[1] || it.Key == k[2]}}
+		}
+		return src
+	}
+	dldir := t.TempDir()
+	cfg := quietCfg(dldir, mk(), newDL(t, dldir))
+	cfg.Sidecars = true
+	sum, err := Run(context.Background(), cfg)
+	if err != nil || sum.Downloaded != 2 || sum.SkippedArchived != 2 || sum.Failed != 0 {
+		t.Fatalf("%v %+v", err, sum)
+	}
+	if exists(filepath.Join(dldir, k[1])) || !exists(filepath.Join(dldir, k[0])) {
+		t.Error("wrong folders")
+	}
+
+	// -n counts the items that were saved, not the archived ones that were passed over
+	dldir = t.TempDir()
+	cfg = quietCfg(dldir, mk(), newDL(t, dldir))
+	cfg.Limit = 2
+	sum, err = Run(context.Background(), cfg)
+	if err != nil || sum.Downloaded != 2 || !exists(filepath.Join(dldir, k[3])) {
+		t.Fatalf("%v %+v", err, sum)
+	}
+
+	dldir = t.TempDir()
+	cfg = quietCfg(dldir, mk(), newDL(t, dldir))
+	cfg.IncludeArchived = true
+	cfg.Sidecars = true
+	sum, err = Run(context.Background(), cfg)
+	if err != nil || sum.Downloaded != 4 || sum.SkippedArchived != 0 {
+		t.Fatalf("%v %+v", err, sum)
+	}
+	if !strings.Contains(readFile(t, filepath.Join(dldir, ".meta", k[1]+".json")), `"archived": true`) {
+		t.Error("sidecar lacks archived")
+	}
+}

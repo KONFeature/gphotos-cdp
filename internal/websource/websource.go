@@ -129,11 +129,10 @@ func (s *Source) Details(ctx context.Context, keys []string) (map[string]engine.
 // by the worker right before its download, through Target.Resolve.
 func (s *Source) DownloadTargets(ctx context.Context, items []engine.Item) (map[string][]engine.Target, error) {
 	// One lookup per context: the library, and each album for album-only items.
+	// Videos are looked up too: only the archived flag is wanted from them.
 	photoKeys := map[string][]string{}
 	for _, it := range items {
-		if !it.IsVideo {
-			photoKeys[it.Album] = append(photoKeys[it.Album], it.Key)
-		}
+		photoKeys[it.Album] = append(photoKeys[it.Album], it.Key)
 	}
 	infos := map[string]gpweb.Info{}
 	for album, keys := range photoKeys {
@@ -154,9 +153,13 @@ func (s *Source) DownloadTargets(ctx context.Context, items []engine.Item) (map[
 	out := make(map[string][]engine.Target, len(items))
 	for _, it := range items {
 		key := it.Key
+		in, ok := infos[key]
+		if !ok {
+			return nil, fmt.Errorf("no item info for %s", key)
+		}
 		if it.IsVideo {
 			out[key] = []engine.Target{{
-				FileName: it.FileName, IsVideo: true,
+				FileName: it.FileName, IsVideo: true, Archived: in.Archived,
 				Resolve: func(ctx context.Context) (string, error) {
 					u, err := s.C.VideoURL(ctx, key)
 					return u, mapErr(err, false)
@@ -164,20 +167,16 @@ func (s *Source) DownloadTargets(ctx context.Context, items []engine.Item) (map[
 			}}
 			continue
 		}
-		in, ok := infos[key]
-		if !ok {
-			return nil, fmt.Errorf("no item info for %s", key)
-		}
 		if in.IsVideo {
 			return nil, fmt.Errorf("item %s is listed as a photo but is a video", key)
 		}
 		if in.Edited {
 			out[key] = []engine.Target{
-				{URL: in.DownloadURL, FileName: it.FileName, IsEdited: true},
-				{URL: in.OriginalURL, FileName: it.FileName, IsOriginal: true},
+				{URL: in.DownloadURL, FileName: it.FileName, IsEdited: true, Archived: in.Archived},
+				{URL: in.OriginalURL, FileName: it.FileName, IsOriginal: true, Archived: in.Archived},
 			}
 		} else {
-			out[key] = []engine.Target{{URL: in.DownloadURL, FileName: it.FileName}}
+			out[key] = []engine.Target{{URL: in.DownloadURL, FileName: it.FileName, Archived: in.Archived}}
 		}
 	}
 	return out, nil

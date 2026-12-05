@@ -192,7 +192,9 @@ func TestSidecarContents(t *testing.T) {
 	it.Lat, it.Lng, it.Place = &lat, &lng, "Testville"
 	src := newSource(it)
 	src.details[id] = Details{FileName: "VID_1.mp4", Size: 99}
-	if _, err := Run(context.Background(), quietCfg(dldir, src, newDL(t, dldir))); err != nil {
+	cfg := quietCfg(dldir, src, newDL(t, dldir))
+	cfg.IncludeArchived = true
+	if _, err := Run(context.Background(), cfg); err != nil {
 		t.Fatal(err)
 	}
 	var m map[string]any
@@ -222,7 +224,8 @@ func TestSidecarContents(t *testing.T) {
 
 	// -sidecars=false
 	dldir2 := t.TempDir()
-	cfg := quietCfg(dldir2, src, newDL(t, dldir2))
+	cfg = quietCfg(dldir2, src, newDL(t, dldir2))
+	cfg.IncludeArchived = true
 	cfg.Sidecars = false
 	if _, err := Run(context.Background(), cfg); err != nil {
 		t.Fatal(err)

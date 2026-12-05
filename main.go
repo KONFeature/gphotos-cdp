@@ -81,6 +81,7 @@ var (
 	execPathFlag    = flag.String("execpath", "", "path to Chrome/Chromium binary to use")
 	maxFailuresFlag = flag.Int("maxfailures", 5, "stop the sync with an error after this many consecutive items failed to download (failed items are skipped and listed in <dldir>/.failed)")
 	engineFlag      = flag.String("engine", engineAuto, "sync engine: auto (api, falling back to dom for the whole run if the api cannot be used), api, or dom (per-item browser automation)")
+	archivedFlag    = flag.Bool("archived", false, "api engine: also download archived items (the stock tool and the default skip them)")
 	sidecarsFlag    = flag.Bool("sidecars", true, "api engine: write <dldir>/.meta/<id>.json metadata files")
 	listFlag        = flag.Bool("list", false, "api engine: print the items (-from/-to/-album/-n apply) as JSON lines and exit, without downloading")
 	albumsFlag      = flag.Bool("albums", false, "api engine: print the albums as JSON lines and exit")
