@@ -246,6 +246,7 @@ type NewDownload struct {
 	suggestedFilename string
 	targetId          string
 	progressChan      chan bool
+	began             time.Time // when the event was received, to tell a download from a stale one
 }
 
 type Session struct {
@@ -1336,7 +1337,7 @@ func (s *Session) getPhotoData(ctx context.Context, log zerolog.Logger, imageId 
 	log.Debug().Msg("extracting photo data")
 	for {
 		n++
-		start := time.Now()
+		attemptStart := time.Now()
 		log := log.With().Int("attempt", n).Logger()
 		if err := func() error {
 			log.Trace().Msgf("extracting photo data")
@@ -1389,7 +1390,7 @@ func (s *Session) getPhotoData(ctx context.Context, log zerolog.Logger, imageId 
 			}
 
 			if err := chromedp.Run(ctx, chromedp.Sleep(time.Duration(min(2000, (math.Pow(1.5, float64(n-1))-1)*50))*time.Millisecond)); err != nil {
-				return fmt.Errorf("could not extract photo data due to %w", err)
+				return wrapStepError("could not extract photo data", err)
 			}
 			// The DOM reads get their own bound: an unresponsive page must not hold the item for minutes.
 			readCtx, readCancel := context.WithTimeout(ctx, photoDataReadTimeout)
@@ -1401,6 +1402,11 @@ func (s *Session) getPhotoData(ctx context.Context, log zerolog.Logger, imageId 
 			)
 			readCancel()
 			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+					// A slow page: try again. The 45 s and 200 s limits below end the item.
+					log.Debug().Msg("reading photo data timed out, will retry")
+					return nil
+				}
 				return wrapStepError("could not extract photo data", err)
 			}
 
@@ -1415,6 +1421,10 @@ func (s *Session) getPhotoData(ctx context.Context, log zerolog.Logger, imageId 
 					target.ActivateTarget(chromedp.FromContext(ctx).Target.TargetID),
 					chromedp.Sleep(10*time.Millisecond),
 					chromedp.EvaluateAsDevTools(`document.querySelector(`+jsString(`[data-p*=`+cssString(imageId)+`] `+getAriaLabelSelector(loc.OpenInfoMatch))+`)?.click()`, nil)); err != nil {
+					if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+						log.Debug().Msg("clicking the info button timed out, will retry")
+						return nil
+					}
 					return wrapStepError("could not click on info button", err)
 				}
 			}
@@ -1426,7 +1436,7 @@ func (s *Session) getPhotoData(ctx context.Context, log zerolog.Logger, imageId 
 			log.Debug().Int64("duration", time.Since(start).Milliseconds()).Int("triesToSuccess", n).Msgf("done finding photo data nodes")
 			break
 		} else {
-			log.Debug().Int64("duration", time.Since(start).Milliseconds()).Msgf("done attempt to find photo data nodes")
+			log.Debug().Int64("duration", time.Since(attemptStart).Milliseconds()).Msgf("done attempt to find photo data nodes")
 		}
 
 		// Fast-fail when the page never produces any photo info at all —
@@ -1436,15 +1446,19 @@ func (s *Session) getPhotoData(ctx context.Context, log zerolog.Logger, imageId 
 		// some data has loaded and we're waiting on the rest.
 		elapsed := time.Since(start).Seconds()
 		gotAnyData := len(filename) > 0 || len(dateStr) > 0 || len(timeStr) > 0
-		if !gotAnyData && elapsed > 45 {
-			return PhotoData{}, fmt.Errorf("%w: no photo info appeared after 45s — page likely frozen", errCouldNotLoadPhoto)
+		if !gotAnyData && elapsed > 90 {
+			return PhotoData{}, fmt.Errorf("%w: no photo info appeared after 90s — page likely frozen", errCouldNotLoadPhoto)
 		}
 		if elapsed > 200 {
 			return PhotoData{}, fmt.Errorf("%w: incomplete info after 200s (filename=%v date=%v time=%v)", errCouldNotLoadPhoto, len(filename) > 0, len(dateStr) > 0, len(timeStr) > 0)
 		}
 
 		// Do part of the waiting outside of the tab lock, so we don't hog the active tab the whole time
-		time.Sleep(time.Duration(n*500) * time.Millisecond)
+		select {
+		case <-time.After(time.Duration(n*500) * time.Millisecond):
+		case <-ctx.Done():
+			return PhotoData{}, wrapStepError("could not extract photo data", ctx.Err())
+		}
 
 		log.Trace().Msgf("failed attempt to find photo data nodes")
 	}
@@ -1462,7 +1476,9 @@ func (s *Session) getPhotoData(ctx context.Context, log zerolog.Logger, imageId 
 }
 
 // startDownload starts the download of the currently viewed item. It returns
-// with an error if the download does not start within a minute.
+// with an error if the download does not start within two minutes. Download
+// events that began before this call belong to an earlier, abandoned item and
+// are cancelled instead of being taken for this item's download.
 func (s *Session) startDownload(ctx context.Context, log zerolog.Logger, imageId string, isOriginal bool, hasOriginal *bool, downloadChan <-chan NewDownload) (newDownload NewDownload, progressChan <-chan bool, err error) {
 	log.Trace().Msgf("entering startDownload()")
 
@@ -1525,6 +1541,11 @@ func (s *Session) startDownload(ctx context.Context, log zerolog.Logger, imageId
 		case <-timeoutTimer.C:
 			return NewDownload{}, nil, fmt.Errorf("%w for %v", errDownloadStartTimeout, imageId)
 		case newDownload := <-downloadChan:
+			if newDownload.began.Before(start) {
+				log.Warn().Str("GUID", newDownload.GUID).Msgf("ignoring stale download of %s that began before this request", newDownload.suggestedFilename)
+				s.abandonDownload(log, newDownload)
+				continue
+			}
 			log.Trace().Msgf("downloadChan: %v", newDownload)
 			log.Debug().Int64("duration", time.Since(start).Milliseconds()).Str("GUID", newDownload.GUID).Msgf("download started")
 			return newDownload, newDownload.progressChan, nil
@@ -1536,16 +1557,6 @@ func (*Session) checkForStillProcessing(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 4000*time.Millisecond)
 	defer cancel()
 	log.Trace().Msgf("checking for still processing dialog")
-
-	// This text is available before attempting to download, but doesn't show immediately when the page is loaded
-	var undownloadable bool
-	chromedp.Evaluate(`function () {
-		return [...document.querySelectorAll('c-wiz[data-media-key*="document.location.href.trim().split('/').pop()"]')].filter(x => getComputedStyle(x).visibility != 'hidden')[0]?.textContent.indexOf('Your video will be ready soon') >= 0
-	}`, &undownloadable).Do(ctx)
-
-	if undownloadable {
-		return errStillProcessing
-	}
 
 	// The first check only works for requestDownload method (not backup method)
 	var nodes []*cdp.Node
@@ -1614,11 +1625,12 @@ func (s *Session) makeOutDir(imageId string) (string, error) {
 	return newDir, nil
 }
 
-func (s *Session) waitForDownload(log zerolog.Logger, downloadInfo NewDownload, downloadProgressChan <-chan bool, imageId string) error {
+func (s *Session) waitForDownload(ctx context.Context, log zerolog.Logger, downloadInfo NewDownload, downloadProgressChan <-chan bool, imageId string) error {
 	log = log.With().Str("GUID", downloadInfo.GUID).Logger()
 
 	log.Trace().Msgf("entering waitForDownload")
 	downloadTimeout := time.NewTimer(time.Minute)
+	defer downloadTimeout.Stop()
 progressLoop:
 	for {
 		select {
@@ -1634,13 +1646,15 @@ progressLoop:
 			}
 		case <-downloadTimeout.C:
 			return fmt.Errorf("timeout waiting for download to complete for %v", imageId)
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 	return nil
 }
 
 // processDownload creates a directory in s.downloadDir with name = imageId and moves the downloaded files into that directory
-func (s *Session) processDownload(log zerolog.Logger, downloadInfo NewDownload, isOriginal, hasOriginal bool, imageId string, data PhotoData) error {
+func (s *Session) processDownload(log zerolog.Logger, downloadInfo NewDownload, isOriginal bool, imageId string, data PhotoData) error {
 	log.Trace().Msgf("entering processDownload")
 	start := time.Now()
 
@@ -1676,11 +1690,11 @@ func (s *Session) processDownload(log zerolog.Logger, downloadInfo NewDownload, 
 			filename = data.filename
 		}
 
-		if isOriginal || !hasOriginal {
-			// Error if filename is not the expected filename
-			if !compareMangled(data.filename, filename) {
-				return fmt.Errorf("expected file %s but downloaded file %s for %s (%w)", data.filename, filename, imageId, errUnexpectedDownload)
-			}
+		// Error if filename is not the expected filename. This also applies to the
+		// edited version of an item that has an original: Google gives both the
+		// same name, and a mismatch means the download belongs to another item.
+		if !compareMangled(data.filename, filename) {
+			return fmt.Errorf("expected file %s but downloaded file %s for %s (%w)", data.filename, filename, imageId, errUnexpectedDownload)
 		}
 
 		if isOriginal {
@@ -1714,7 +1728,38 @@ func (s *Session) processDownload(log zerolog.Logger, downloadInfo NewDownload, 
 	return nil
 }
 
-// downloadAndProcessItem starts a download then sends it to processDownload for processing
+// abandonDownload cancels a download of the browser that nobody will use and
+// removes what it wrote to the tmp dir.
+func (s *Session) abandonDownload(log zerolog.Logger, d NewDownload) {
+	if d.GUID == "" {
+		return
+	}
+	if s.parentContext != nil {
+		if c := chromedp.FromContext(s.parentContext); c != nil && c.Browser != nil {
+			ctx, cancel := context.WithTimeout(s.parentContext, 5*time.Second)
+			if err := browser.CancelDownload(d.GUID).Do(cdp.WithExecutor(ctx, c.Browser)); err != nil {
+				log.Trace().Err(err).Str("GUID", d.GUID).Msg("could not cancel download")
+			}
+			cancel()
+		}
+	}
+	for _, name := range []string{d.GUID, d.GUID + ".crdownload"} {
+		if err := os.Remove(filepath.Join(s.downloadDirTmp, name)); err == nil {
+			log.Debug().Str("GUID", d.GUID).Msg("removed abandoned download")
+		}
+	}
+}
+
+func (s *Session) photoData(ctx context.Context, log zerolog.Logger, imageId string) (PhotoData, error) {
+	if s.getPhotoDataFn != nil {
+		return s.getPhotoDataFn(ctx, log, imageId)
+	}
+	return s.getPhotoData(ctx, log, imageId)
+}
+
+// downloadAndProcessItem starts a download then sends it to processDownload for processing.
+// When it returns, none of its goroutines is running any more, and on error
+// the item has no folder: nothing can land in it after the failure.
 func (s *Session) downloadAndProcessItem(ctx context.Context, log zerolog.Logger, imageId string, newDownloadChan <-chan NewDownload) error {
 	log.Trace().Msgf("entering downloadAndProcessItem")
 	start := time.Now()
@@ -1723,14 +1768,17 @@ func (s *Session) downloadAndProcessItem(ctx context.Context, log zerolog.Logger
 	defer cancel()
 
 	photoDataChan := make(chan PhotoData, 2)
-	// Buffered for every possible sender (photo data, two downloads, deadline)
-	// so they never block once this function has returned.
+	// Buffered for every possible sender (photo data, two downloads, deadline).
 	errChan := make(chan error, 4)
-	jobsRemaining := 3
+	var jobsRemaining atomic.Int32
+	jobsRemaining.Store(3)
+	var wg sync.WaitGroup
 
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		log.Trace().Msgf("getting photo data")
-		data, err := s.getPhotoData(ctx, log, imageId)
+		data, err := s.photoData(ctx, log, imageId)
 		if err != nil {
 			errChan <- err
 		} else if fromDate != (time.Time{}) && data.date.Before(fromDate) {
@@ -1748,8 +1796,13 @@ func (s *Session) downloadAndProcessItem(ctx context.Context, log zerolog.Logger
 
 	startDownloadMu := sync.Mutex{}
 	hasOriginalChan := make(chan bool, 1)
+	startDownloadStep := s.startDownload
+	if s.startDownloadFn != nil {
+		startDownloadStep = s.startDownloadFn
+	}
 
 	doDownload := func(isOriginal bool) {
+		defer wg.Done()
 		start := time.Now()
 		log := log.With().Bool("isOriginal", isOriginal).Logger()
 		var hasOriginal bool
@@ -1764,7 +1817,7 @@ func (s *Session) downloadAndProcessItem(ctx context.Context, log zerolog.Logger
 			var downloadInfo NewDownload
 			var downloadProgressChan <-chan bool
 			startDownloadMu.Lock()
-			downloadInfo, downloadProgressChan, err = s.startDownload(ctx, log, imageId, isOriginal, hasOriginalPtr, newDownloadChan)
+			downloadInfo, downloadProgressChan, err = startDownloadStep(ctx, log, imageId, isOriginal, hasOriginalPtr, newDownloadChan)
 			startDownloadMu.Unlock()
 			if i == 0 && !isOriginal {
 				hasOriginalChan <- hasOriginal
@@ -1772,86 +1825,95 @@ func (s *Session) downloadAndProcessItem(ctx context.Context, log zerolog.Logger
 			if err != nil {
 				log.Trace().Msgf("download failed: %v", err)
 				break
-			} else {
-				err = s.waitForDownload(log, downloadInfo, downloadProgressChan, imageId)
-				if err != nil {
-					break
-				}
-
-				log.Trace().Msgf("download completed, will continue processing when photo data is ready")
-				if photoData == (PhotoData{}) {
-					select {
-					case photoData = <-photoDataChan:
-					case <-ctx.Done():
-						err = ctx.Err()
-					}
-					if err != nil {
-						break
-					}
-				}
-				err = s.processDownload(log, downloadInfo, isOriginal, hasOriginal, imageId, photoData)
-				if errors.Is(err, errUnexpectedDownload) {
-					log.Err(err).Msgf("error processing download for %s (try %d/3)", imageId, i+1)
-					continue
-				}
-				log.Debug().Int64("duration", time.Since(start).Milliseconds()).Msgf("doDownload done")
-				break
 			}
+
+			err = s.waitForDownload(ctx, log, downloadInfo, downloadProgressChan, imageId)
+			if err == nil && photoData == (PhotoData{}) {
+				log.Trace().Msgf("download completed, will continue processing when photo data is ready")
+				select {
+				case photoData = <-photoDataChan:
+				case <-ctx.Done():
+				}
+			}
+			if err == nil {
+				// The item may have failed meanwhile: never put files in its folder then.
+				err = ctx.Err()
+			}
+			if err == nil {
+				err = s.processDownload(log, downloadInfo, isOriginal, imageId, photoData)
+			}
+			if err != nil {
+				// the download is not used: don't leave it in the browser or in tmp
+				s.abandonDownload(log, downloadInfo)
+			}
+			if errors.Is(err, errUnexpectedDownload) {
+				log.Err(err).Msgf("error processing download for %s (try %d/3)", imageId, i+1)
+				continue
+			}
+			if err == nil {
+				log.Debug().Int64("duration", time.Since(start).Milliseconds()).Msgf("doDownload done")
+			}
+			break
 		}
 		errChan <- err
 	}
 
+	wg.Add(1)
 	go doDownload(false)
 	if <-hasOriginalChan {
+		wg.Add(1)
 		go doDownload(true)
 	} else {
-		jobsRemaining--
+		jobsRemaining.Add(-1)
 	}
 
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		deadline := time.NewTimer(itemDeadline)
+		defer deadline.Stop()
+		ticker := time.NewTicker(60 * time.Second)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				errChan <- ctx.Err()
 				return
-			case <-time.After(60 * time.Second):
-				log.Trace().Msgf("downloadAndProcessItem: waiting for %d jobs to finish", jobsRemaining)
+			case <-ticker.C:
+				log.Trace().Msgf("downloadAndProcessItem: waiting for %d jobs to finish", jobsRemaining.Load())
 			case <-deadline.C:
-				errChan <- fmt.Errorf("%w: waiting for %d jobs for %s", errItemDeadline, jobsRemaining, imageId)
+				errChan <- fmt.Errorf("%w: waiting for %d jobs for %s", errItemDeadline, jobsRemaining.Load(), imageId)
 				return
 			}
 		}
 	}()
 
+	var result error
 	for err := range errChan {
-		jobsRemaining--
+		remaining := jobsRemaining.Add(-1)
 		if err != nil {
-			log.Trace().Msgf("downloadAndProcessItem: job result %s, %d jobs remaining", err.Error(), jobsRemaining)
-			if !errors.Is(err, errStillProcessing) {
-				if !errors.Is(err, context.Canceled) {
-					captureScreenshot(ctx, filepath.Join(s.downloadDir, "error"))
-				}
-
-				log.Info().Msgf("unrecoverable error occurred during download, removing files already downloaded for this item")
-				// Error downloading original or generated image, remove files already downloaded
-				if err := os.RemoveAll(filepath.Join(s.downloadDir, imageId)); err != nil {
-					log.Err(err).Msgf("error removing files already downloaded: %v", err)
-				}
-			}
-
-			return err
-		} else {
-			log.Trace().Msgf("downloadAndProcessItem: job result done, %d jobs remaining", jobsRemaining)
+			log.Trace().Msgf("downloadAndProcessItem: job result %s, %d jobs remaining", err.Error(), remaining)
+			result = err
+			break
 		}
-		if jobsRemaining == 0 {
+		log.Trace().Msgf("downloadAndProcessItem: job result done, %d jobs remaining", remaining)
+		if remaining == 0 {
 			log.Debug().Int64("duration", time.Since(start).Milliseconds()).Msgf("downloadAndProcessItem successfully completed")
-			return nil
+			break
 		}
 	}
 
-	// If we get here, the channel was closed but jobsRemaining > 0
-	return ctx.Err()
+	// Stop the other jobs and wait for them: only then is it safe to clean up.
+	cancel()
+	wg.Wait()
+
+	if result != nil {
+		log.Debug().Msgf("error during download, removing files already downloaded for this item")
+		if err := os.RemoveAll(filepath.Join(s.downloadDir, imageId)); err != nil {
+			log.Err(err).Msgf("error removing files already downloaded: %v", err)
+		}
+	}
+	return result
 }
 
 // handleZip handles the case where the currently item is a zip file. It extracts
@@ -2665,6 +2727,7 @@ func setFileDate(filepath string, date time.Time) error {
 }
 
 func startDownloadListener(ctx context.Context, newDownloadChan chan NewDownload) {
+	var muDownloads sync.Mutex
 	currentDownloads := make(map[string]chan bool)
 
 	// Listen for new download events
@@ -2674,11 +2737,17 @@ func startDownloadListener(ctx context.Context, newDownloadChan chan NewDownload
 			if ev.SuggestedFilename == "downloads.html" {
 				return
 			}
+			muDownloads.Lock()
 			if _, exists := currentDownloads[ev.GUID]; !exists {
-				currentDownloads[ev.GUID] = make(chan bool)
+				// Buffered, so that the completion is never lost nor blocks when
+				// nobody waits for this download any more (the item was abandoned).
+				currentDownloads[ev.GUID] = make(chan bool, 1)
 			}
+			progressChan := currentDownloads[ev.GUID]
+			muDownloads.Unlock()
+			nd := NewDownload{ev.GUID, ev.SuggestedFilename, ev.FrameID.String(), progressChan, time.Now()}
 			go func() {
-				newDownloadChan <- NewDownload{ev.GUID, ev.SuggestedFilename, ev.FrameID.String(), currentDownloads[ev.GUID]}
+				newDownloadChan <- nd
 			}()
 		}
 	})
@@ -2686,20 +2755,29 @@ func startDownloadListener(ctx context.Context, newDownloadChan chan NewDownload
 	// Listen for download progress events
 	chromedp.ListenBrowser(ctx, func(v interface{}) {
 		if ev, ok := v.(*browser.EventDownloadProgress); ok {
-			if ev.State == browser.DownloadProgressStateInProgress {
+			muDownloads.Lock()
+			defer muDownloads.Unlock()
+			progressChan := currentDownloads[ev.GUID]
+			if progressChan == nil {
+				return
+			}
+			switch ev.State {
+			case browser.DownloadProgressStateInProgress:
 				select {
-				case currentDownloads[ev.GUID] <- false:
+				case progressChan <- false:
 				default:
 				}
-			}
-			if ev.State == browser.DownloadProgressStateCompleted {
+			case browser.DownloadProgressStateCompleted:
 				log.Trace().Str("GUID", ev.GUID).Msgf("received download completed event")
-				progressChan := currentDownloads[ev.GUID]
 				delete(currentDownloads, ev.GUID)
-				go func() {
-					time.Sleep(1 * time.Millisecond)
-					progressChan <- true
-				}()
+				// replace a pending "in progress" by "done"
+				select {
+				case <-progressChan:
+				default:
+				}
+				progressChan <- true
+			case browser.DownloadProgressStateCanceled:
+				delete(currentDownloads, ev.GUID)
 			}
 		}
 	})
