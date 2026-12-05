@@ -5,6 +5,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/spraot/gphotos-cdp/internal/dlmgr"
@@ -76,6 +77,12 @@ func (it *Item) apply(d Details) {
 	}
 }
 
+// ErrAlbumPhotoUnfetchable is wrapped by a Source when it cannot resolve the download of a
+// photo of a shared album that is not in the library (no share key, or the server refuses
+// the lookup). The item fails like any other, but the run counts it as album_unfetchable and
+// it does not count towards the failure streak: it would fail on every run.
+var ErrAlbumPhotoUnfetchable = errors.New("album photo cannot be resolved")
+
 // Target is one file to download for an item.
 type Target struct {
 	URL string
@@ -87,6 +94,14 @@ type Target struct {
 	IsEdited   bool // the edited version of an edited item (its extension may differ)
 	IsVideo    bool
 	Archived   bool // the item is archived (set on every target of the item)
+	// IsArchive: the download is a zip (Google zips a motion photo: a still and a
+	// video); its entries are extracted into the item's directory. The size is not
+	// known in advance and Chrome announces "Photos.zip".
+	IsArchive bool
+	// Loose: the served file may be a conversion of the original (another extension
+	// and size), so only the name without its extension is checked. Used for the
+	// photos of other people's shared albums.
+	Loose bool
 	// Resolve, when URL is empty, returns the URL at the last moment: the
 	// worker calls it right before the download (video URLs are short-lived and
 	// cost one paced request each).

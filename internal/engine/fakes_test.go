@@ -147,6 +147,7 @@ type fakeDL struct {
 	n         int
 	suggested map[string]string // url -> suggested file name
 	errs      map[string]error  // url -> failure
+	content   map[string][]byte // url -> bytes (default: "bytes of <url>")
 	fetched   []string
 	requests  []dlmgr.Request
 	hook      func(ctx context.Context, url string) error // runs before the download completes
@@ -192,6 +193,11 @@ func (d *fakeDL) Fetch(ctx context.Context, req dlmgr.Request) (dlmgr.Result, er
 	}
 	path := filepath.Join(d.dir, guid)
 	data := "bytes of " + url
+	d.mu.Lock()
+	if c, ok := d.content[url]; ok {
+		data = string(c)
+	}
+	d.mu.Unlock()
 	if werr := os.WriteFile(path, []byte(data), 0o600); werr != nil {
 		return dlmgr.Result{}, werr
 	}

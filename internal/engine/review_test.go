@@ -358,10 +358,10 @@ func TestAlbumSyncJoinsOnDedupKeyAndKeepsAlbumOnlyItemsUnderTheirScopedKey(t *te
 	k := ids(4)
 	src := newSource(day(k[0], 4), day(k[1], 3), day(k[2], 2), day(k[3], 1))
 	// album keys are album-scoped; only the dedup key matches the library
-	a0, a1, a2, a3 := day("ALBUMSCOPED0001", 4), day("ALBUMSCOPED0002", 2), day("ALBUMSCOPED0003", 9), day("ALBUMSCOPED0004", 8)
-	a0.DedupKey, a1.DedupKey, a2.DedupKey, a3.DedupKey = "DEDUP-"+k[0], "DEDUP-"+k[2], "DEDUP-NOT-IN-LIBRARY", "DEDUP-NOT-IN-LIBRARY-EITHER"
-	a2.IsVideo = true // someone else's photo (a3) cannot be fetched, their video (a2) can
-	src.albumItems = map[string][]Item{"ALBUMKEY1234": {a0, a1, a2, a3}}
+	a0, a1, a2, a3, a4 := day("ALBUMSCOPED0001", 4), day("ALBUMSCOPED0002", 2), day("ALBUMSCOPED0003", 9), day("ALBUMSCOPED0004", 8), day("ALBUMSCOPED0005", 7)
+	a0.DedupKey, a1.DedupKey, a2.DedupKey, a3.DedupKey, a4.DedupKey = "DEDUP-"+k[0], "DEDUP-"+k[2], "DEDUP-NOT-IN-LIBRARY", "DEDUP-NOT-IN-LIBRARY-EITHER", "DEDUP-NOT-IN-LIBRARY-THIRD"
+	a2.IsVideo = true // other people's video (a2) and photos (a3, a4): all are fetched, but the source cannot resolve a4
+	src.albumItems = map[string][]Item{"ALBUMKEY1234": {a0, a1, a2, a3, a4}}
 	album := &albumSeen{}
 	src.targetsErr = func(it Item) error {
 		if it.Album != "" {
@@ -369,6 +369,9 @@ func TestAlbumSyncJoinsOnDedupKeyAndKeepsAlbumOnlyItemsUnderTheirScopedKey(t *te
 				return errors.New("wrong album context")
 			}
 			album.seen = append(album.seen, it.Key)
+			if it.Key == "ALBUMSCOPED0005" {
+				return fmt.Errorf("%w: no share key", ErrAlbumPhotoUnfetchable)
+			}
 		}
 		return nil
 	}
@@ -379,17 +382,19 @@ func TestAlbumSyncJoinsOnDedupKeyAndKeepsAlbumOnlyItemsUnderTheirScopedKey(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sum.Downloaded != 3 || sum.AlbumOnly != 1 || sum.AlbumUnfetchable != 1 || sum.Failed != 0 {
+	if sum.Downloaded != 4 || sum.AlbumOnly != 3 || sum.AlbumUnfetchable != 1 || sum.Failed != 1 {
 		t.Errorf("summary %+v", sum)
 	}
-	if !exists(filepath.Join(dldir, "ALBUMSCOPED0003", "ALBUMSCOPED0003.jpg")) {
-		t.Error("album-only item not saved under its album-scoped key")
+	for _, id := range []string{"ALBUMSCOPED0003", "ALBUMSCOPED0004"} {
+		if !exists(filepath.Join(dldir, id, id+".jpg")) {
+			t.Errorf("album-only item %s not saved under its album-scoped key", id)
+		}
 	}
-	if exists(filepath.Join(dldir, "ALBUMSCOPED0004")) || exists(filepath.Join(dldir, ".failed")) {
-		t.Error("an unfetchable album photo must be neither saved nor recorded in .failed")
+	if exists(filepath.Join(dldir, "ALBUMSCOPED0005")) || !strings.Contains(readFile(t, filepath.Join(dldir, ".failed")), "ALBUMSCOPED0005") {
+		t.Error("an album photo the source cannot resolve must fail like any item: not saved, listed in .failed")
 	}
-	if len(album.seen) != 1 || album.seen[0] != "ALBUMSCOPED0003" {
-		t.Errorf("only the album-only item is looked up in the album context: %v", album.seen)
+	if len(album.seen) < 3 {
+		t.Errorf("album-only items are looked up in the album context: %v", album.seen)
 	}
 	for _, id := range []string{k[0], k[2]} {
 		if !exists(filepath.Join(dldir, id, id+".jpg")) {

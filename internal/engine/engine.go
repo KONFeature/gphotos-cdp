@@ -87,8 +87,8 @@ type Summary struct {
 	Skipped          int // already on disk
 	Failed           int
 	SkippedArchived  int // archived items left alone (see Config.IncludeArchived)
-	AlbumOnly        int // album videos not in the library, saved under their album-scoped key
-	AlbumUnfetchable int // album photos not in the library: only the dom engine can fetch them
+	AlbumOnly        int // album items not in the library, saved under their album-scoped key
+	AlbumUnfetchable int // album-only photos the source could not resolve (counted as failed items too)
 	Bytes            int64
 	Wall             time.Duration
 	ListingDone      bool // the listing finished without error (downloads may still have failed)
@@ -299,15 +299,6 @@ func (e *engine) listAlbum(ctx context.Context, local map[string]struct{}, enoug
 				// does, and resolved in the context of the album.
 				lib = ai
 				lib.Album = e.cfg.Album
-				if !lib.IsVideo {
-					// The server refuses the item info of these photos (the page
-					// gets the same error) and their base URL answers 403: only the
-					// dom engine can fetch them. Not an item failure: it would
-					// fail on every run.
-					e.albumUnfetchable.Add(1)
-					e.log.Info().Str("id", lib.Key).Msg("album photo that is not in the library cannot be fetched by the api engine, use -engine dom -album for it")
-					continue
-				}
 				e.albumOnly.Add(1)
 			}
 			if _, dup := taken[lib.Key]; dup {
@@ -324,7 +315,7 @@ func (e *engine) listAlbum(ctx context.Context, local map[string]struct{}, enoug
 		return nil, err
 	}
 	if n := e.albumOnly.Load(); n > 0 {
-		e.log.Info().Int64("album_only", n).Msg("album videos that are not in the library are saved under their album-scoped key")
+		e.log.Info().Int64("album_only", n).Msg("album items that are not in the library are saved under their album-scoped key")
 	}
 	if e.cfg.Limit == 0 {
 		missing = nil
@@ -662,6 +653,9 @@ func (e *engine) handle(ctx context.Context, j job, b *budget, st *runState, set
 		return
 	}
 	e.failed.Add(1)
+	if errors.Is(err, ErrAlbumPhotoUnfetchable) {
+		e.albumUnfetchable.Add(1)
+	}
 	e.log.Warn().Err(err).Str("id", id).Msg("item failed, skipping")
 	wasFailing := e.fails.wasFailing(id)
 	e.fails.record(id, time.Now(), err)
@@ -678,7 +672,7 @@ func (e *engine) handle(ctx context.Context, j job, b *budget, st *runState, set
 	}
 
 	st.mu.Lock()
-	if !errors.Is(err, errUnsupportedZip) { // permanent: it will fail on every run
+	if !errors.Is(err, errUnsupportedZip) && !errors.Is(err, ErrAlbumPhotoUnfetchable) { // permanent: it will fail on every run
 		if wasFailing {
 			st.prevStreak++
 		} else {
@@ -760,8 +754,11 @@ func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
 		}
 	}
 	for _, t := range targets {
-		req := dlmgr.Request{URL: t.URL, ExpectName: t.FileName, AnyExt: t.IsEdited}
-		if !t.IsEdited {
+		req := dlmgr.Request{URL: t.URL, ExpectName: t.FileName, AnyExt: t.IsEdited || t.Loose}
+		switch {
+		case t.IsArchive:
+			req.ExpectName, req.AnyExt = archiveName, false
+		case !t.IsEdited && !t.Loose:
 			// The details give the size of the original: exact for the original of
 			// an edited item, a plain photo and a video. The edited version's size
 			// is not known.
@@ -783,13 +780,24 @@ func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
 		return 0, err
 	}
 
-	names, err := finalNames(targets, results)
-	if err != nil {
-		discardAll()
-		if errors.Is(err, errUnsupportedZip) {
-			e.log.Warn().Str("id", it.Key).Msg("zip download rejected: the item is probably a motion photo, which the api engine cannot save; use -engine dom for it")
+	archive := targets[0].IsArchive
+	for _, t := range targets {
+		if t.IsArchive != archive || (archive && len(targets) != 1) {
+			discardAll()
+			return 0, errors.New("a zip download is only supported as the single file of an item")
 		}
-		return 0, err
+	}
+	var names []string
+	var err error
+	if !archive {
+		names, err = finalNames(targets, results)
+		if err != nil {
+			discardAll()
+			if errors.Is(err, errUnsupportedZip) {
+				e.log.Warn().Str("id", it.Key).Msg("zip download rejected: the item is probably a motion photo, which the api engine cannot save; use -engine dom for it")
+			}
+			return 0, err
+		}
 	}
 	var total int64
 	for _, r := range results {
@@ -803,15 +811,23 @@ func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
 	}
 	defer os.RemoveAll(stage)
 	mtime := it.MTime()
-	for i, r := range results {
-		dst := filepath.Join(stage, names[i])
-		if err := os.Rename(r.Path, dst); err != nil {
-			discardAll()
+	if archive {
+		names, err = extractArchive(results[0].Path, stage, mtime)
+		discardAll() // the zip itself is not kept
+		if err != nil {
 			return 0, err
 		}
-		if err := os.Chtimes(dst, mtime, mtime); err != nil {
-			discardAll()
-			return 0, err
+	} else {
+		for i, r := range results {
+			dst := filepath.Join(stage, names[i])
+			if err := os.Rename(r.Path, dst); err != nil {
+				discardAll()
+				return 0, err
+			}
+			if err := os.Chtimes(dst, mtime, mtime); err != nil {
+				discardAll()
+				return 0, err
+			}
 		}
 	}
 	// Media files are not fsynced (the cost on a hard disk is high): after a
