@@ -133,8 +133,8 @@ func TestListPageConvertsItemsAndLeavesBoundsToTheEngine(t *testing.T) {
 	// 2023-11-14 22:13:20 UTC: far older than the bound below; gpweb must not drop it.
 	f := &fakeTransport{timeline: []any{[]any{listRow("AF1QipTEST0001", 1700000000000)}, nil, "1700000000000"}}
 	s := newSource(f)
-	items, next, err := s.ListPage(context.Background(), "", time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), time.Time{})
-	if err != nil || next != "" || len(items) != 1 {
+	items, raw, next, err := s.ListPage(context.Background(), "", time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), time.Time{})
+	if err != nil || next != "" || len(items) != 1 || raw != 1 {
 		t.Fatalf("%+v %q %v", items, next, err)
 	}
 	it := items[0]
@@ -148,14 +148,14 @@ func TestListPageShapeErrorIsDrift(t *testing.T) {
 	bad := listRow("AF1QipTEST0001", 1700000000000)
 	bad[2] = "no"
 	s := newSource(&fakeTransport{timeline: []any{[]any{bad}, nil, "1"}})
-	if _, _, err := s.ListPage(context.Background(), "", time.Time{}, time.Time{}); !errors.Is(err, gperr.ErrSchemaDrift) {
+	if _, _, _, err := s.ListPage(context.Background(), "", time.Time{}, time.Time{}); !errors.Is(err, gperr.ErrSchemaDrift) {
 		t.Errorf("%v", err)
 	}
 }
 
 func TestBlockedStatusStopsTheRun(t *testing.T) {
 	s := newSource(&fakeTransport{status: 403})
-	_, _, err := s.ListPage(context.Background(), "", time.Time{}, time.Time{})
+	_, _, _, err := s.ListPage(context.Background(), "", time.Time{}, time.Time{})
 	if !errors.Is(err, gperr.ErrBlocked) {
 		t.Errorf("%v", err)
 	}

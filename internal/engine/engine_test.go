@@ -695,8 +695,8 @@ func TestUnsafeOrUnknownShapesAreDrift(t *testing.T) {
 
 type loopSource struct{ *fakeSource }
 
-func (l *loopSource) ListPage(ctx context.Context, cursor string, from, to time.Time) ([]Item, string, error) {
-	return nil, "same", nil
+func (l *loopSource) ListPage(ctx context.Context, cursor string, from, to time.Time) ([]Item, int, string, error) {
+	return nil, 0, "same", nil
 }
 
 func TestMissingDetailsIsAnItemFailure(t *testing.T) {

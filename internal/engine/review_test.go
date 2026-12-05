@@ -210,13 +210,10 @@ type cycleSource struct {
 	calls int
 }
 
-func (c *cycleSource) ListPage(ctx context.Context, cursor string, from, to time.Time) ([]Item, string, error) {
+func (c *cycleSource) ListPage(ctx context.Context, cursor string, from, to time.Time) ([]Item, int, string, error) {
 	c.calls++
 	i := c.calls % 2
-	if c.calls > 2 {
-		return c.pages[i], "c" + strconv.Itoa(i), nil
-	}
-	return c.pages[i], "c" + strconv.Itoa(i), nil
+	return c.pages[i], len(c.pages[i]), "c" + strconv.Itoa(i), nil
 }
 
 func TestInterruptedDownloadOnAFullDiskIsRunLevel(t *testing.T) {

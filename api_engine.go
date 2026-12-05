@@ -52,8 +52,8 @@ var webSourceFactory = func(ctx context.Context) (engine.Source, error) {
 // driftSource fails every listing page like a changed response layout would.
 type driftSource struct{ engine.Source }
 
-func (driftSource) ListPage(context.Context, string, time.Time, time.Time) ([]engine.Item, string, error) {
-	return nil, "", fmt.Errorf("%w: forced by %s", gperr.ErrSchemaDrift, forceDriftEnv)
+func (driftSource) ListPage(context.Context, string, time.Time, time.Time) ([]engine.Item, int, string, error) {
+	return nil, 0, "", fmt.Errorf("%w: forced by %s", gperr.ErrSchemaDrift, forceDriftEnv)
 }
 
 // apiWorkers resolves -workers for the api engine: its default is 4, and an

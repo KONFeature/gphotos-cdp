@@ -104,19 +104,19 @@ func convertItems(in []gpweb.Item) []engine.Item {
 // ListPage implements engine.Source. The bounds are not handed to gpweb: it
 // would drop whole pages, which the engine's pager reads as empty pages; the
 // pager filters and stops at the lower bound itself.
-func (s *Source) ListPage(ctx context.Context, cursor string, _, _ time.Time) ([]engine.Item, string, error) {
+func (s *Source) ListPage(ctx context.Context, cursor string, _, _ time.Time) ([]engine.Item, int, string, error) {
 	cur, err := decodeCursor(cursor)
 	if err != nil {
-		return nil, "", err
+		return nil, 0, "", err
 	}
 	items, next, done, err := s.C.ListPage(ctx, cur, time.Time{}, time.Time{})
 	if err != nil {
-		return nil, "", mapErr(err, true)
+		return nil, 0, "", mapErr(err, true)
 	}
 	if done {
-		return convertItems(items), "", nil
+		return convertItems(items), len(items), "", nil
 	}
-	return convertItems(items), encodeCursor(next), nil
+	return convertItems(items), len(items), encodeCursor(next), nil
 }
 
 // Details implements engine.Source.

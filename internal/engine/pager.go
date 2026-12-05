@@ -76,10 +76,12 @@ func (p *pager) each(ctx context.Context, fn func(items []Item) (stop bool, err 
 		}
 		var items []Item
 		var next string
+		var raw int
 		if p.album != "" {
 			items, next, err = p.src.AlbumItems(ctx, p.album, cursor)
+			raw = len(items)
 		} else {
-			items, next, err = p.src.ListPage(ctx, cursor, wFrom, wTo)
+			items, raw, next, err = p.src.ListPage(ctx, cursor, wFrom, wTo)
 		}
 		if err != nil {
 			return false, fmt.Errorf("list page %d: %w", page, err)
@@ -99,7 +101,8 @@ func (p *pager) each(ctx context.Context, fn func(items []Item) (stop bool, err 
 				fresh = append(fresh, it)
 			}
 		}
-		if len(items) == 0 {
+		// Empty means Google returned no row at all, before the date filter.
+		if raw == 0 {
 			empty++
 			if next != "" && empty >= maxEmptyPages {
 				return false, fmt.Errorf("%w: %d empty pages before the end of the listing", gperr.ErrSchemaDrift, empty)

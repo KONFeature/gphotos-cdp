@@ -185,7 +185,7 @@ type overlapSource struct {
 	pages [][]Item
 }
 
-func (o *overlapSource) ListPage(_ context.Context, cursor string, _, _ time.Time) ([]Item, string, error) {
+func (o *overlapSource) ListPage(_ context.Context, cursor string, _, _ time.Time) ([]Item, int, string, error) {
 	i := 0
 	if cursor != "" {
 		fmt.Sscanf(cursor, "p%d", &i)
@@ -194,7 +194,7 @@ func (o *overlapSource) ListPage(_ context.Context, cursor string, _, _ time.Tim
 	if i+1 < len(o.pages) {
 		next = fmt.Sprintf("p%d", i+1)
 	}
-	return o.pages[i], next, nil
+	return o.pages[i], len(o.pages[i]), next, nil
 }
 
 func TestItemsSharingAMillisecondAcrossAPageBoundaryAreNeitherLostNorDuplicated(t *testing.T) {
@@ -212,4 +212,41 @@ func TestItemsSharingAMillisecondAcrossAPageBoundaryAreNeitherLostNorDuplicated(
 	if len(dl.fetched) != 4 {
 		t.Errorf("fetched %d times: a repeated item was downloaded twice", len(dl.fetched))
 	}
+}
+
+// rawSource returns pages whose rows were all dropped by the Source itself
+// (outside the bounds): raw > 0 with no item.
+type rawSource struct {
+	*fakeSource
+	droppedPages int
+}
+
+func (r *rawSource) ListPage(_ context.Context, cursor string, _, _ time.Time) ([]Item, int, string, error) {
+	i := 0
+	fmt.Sscanf(cursor, "p%d", &i)
+	if i >= r.droppedPages {
+		return nil, 0, "", nil
+	}
+	return nil, 50, fmt.Sprintf("p%d", i+1), nil
+}
+
+func TestPageOutsideTheBoundsIsNotAnEmptyPage(t *testing.T) {
+	src := &rawSource{fakeSource: newSource(), droppedPages: 10}
+	p := newPager(src, "", time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC), time.Time{})
+	reached, err := p.each(context.Background(), func([]Item) (bool, error) { return false, nil })
+	if err != nil || !reached {
+		t.Fatalf("10 pages with rows but no item in range: reached=%v err=%v", reached, err)
+	}
+	// raw == 0 pages before the end still count
+	src2 := &emptyRawSource{}
+	_, err = newPager(src2, "", time.Time{}, time.Time{}).each(context.Background(), func([]Item) (bool, error) { return false, nil })
+	if !errors.Is(err, gperr.ErrSchemaDrift) {
+		t.Errorf("empty pages before the end: %v", err)
+	}
+}
+
+type emptyRawSource struct{ *fakeSource }
+
+func (e *emptyRawSource) ListPage(_ context.Context, cursor string, _, _ time.Time) ([]Item, int, string, error) {
+	return nil, 0, cursor + "x", nil
 }

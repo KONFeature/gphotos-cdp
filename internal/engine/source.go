@@ -112,7 +112,10 @@ type Source interface {
 	// page. from and to (zero = unbounded) are advisory capture-time bounds,
 	// already widened by 14 h to cover every time zone; the engine filters
 	// exactly. The listing includes archived items and fills DedupKey.
-	ListPage(ctx context.Context, cursor string, from, to time.Time) (items []Item, next string, err error)
+	// raw is the number of rows Google returned for the page, before any
+	// filtering the Source did itself: only raw == 0 is an empty page, a page
+	// whose items were all dropped by the bounds is not.
+	ListPage(ctx context.Context, cursor string, from, to time.Time) (items []Item, raw int, next string, err error)
 	// Details returns file name, size, camera, caption... for up to ~50 keys at
 	// once. A key missing from the result is treated as an item failure.
 	Details(ctx context.Context, keys []string) (map[string]Details, error)

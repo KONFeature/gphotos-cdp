@@ -78,15 +78,15 @@ func (s *fakeSource) page(all []Item, cursor string) ([]Item, string) {
 	return all[idx:end], next
 }
 
-func (s *fakeSource) ListPage(ctx context.Context, cursor string, from, to time.Time) ([]Item, string, error) {
+func (s *fakeSource) ListPage(ctx context.Context, cursor string, from, to time.Time) ([]Item, int, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pageCalls++
 	if s.listErr != nil {
-		return nil, "", s.listErr
+		return nil, 0, "", s.listErr
 	}
 	items, next := s.page(s.items, cursor)
-	return items, next, nil
+	return items, len(items), next, nil
 }
 
 func (s *fakeSource) Details(ctx context.Context, keys []string) (map[string]Details, error) {
