@@ -3,7 +3,7 @@ package dlmgr
 import (
 	"context"
 	"errors"
-	"github.com/spraot/gphotos-cdp/internal/gperr"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,6 +15,11 @@ import (
 	"time"
 
 	"github.com/chromedp/cdproto/browser"
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/page"
+	"github.com/rs/zerolog"
+
+	"github.com/spraot/gphotos-cdp/internal/gperr"
 )
 
 // fakeChrome stands in for the browser: it receives triggers, and the test
@@ -808,5 +813,103 @@ func TestHardCapAndTrickleFloorDefaults(t *testing.T) {
 		case <-stop:
 			t.Fatal("hard cap not applied")
 		}
+	}
+}
+
+// watcherFixture runs frameWatcher confirmations synchronously.
+type watcherFixture struct {
+	w        *frameWatcher
+	tripped  []error
+	confirms int
+}
+
+func newWatcher(confirm func(context.Context) error) *watcherFixture {
+	f := &watcherFixture{}
+	var cf func(context.Context) error
+	if confirm != nil {
+		cf = func(c context.Context) error { f.confirms++; return confirm(c) }
+	}
+	f.w = newFrameWatcher(context.Background(), "main", func(err error) { f.tripped = append(f.tripped, err) }, cf, zerolog.Nop())
+	f.w.spawn = func(fn func()) { fn() }
+	return f
+}
+
+func TestBenignAccountsFramesNeverTrip(t *testing.T) {
+	f := newWatcher(func(context.Context) error { return gperr.ErrSignedOut }) // would trip if it were asked
+	for _, u := range []string{
+		"https://accounts.google.com/RotateCookiesPage?origin=https%3A%2F%2Fphotos.google.com&yt_pid=1",
+		"https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard",
+		"https://accounts.google.com/o/oauth2/iframe",
+		"https://accounts.google.com/ServiceLogin?passive=true&continue=https%3A%2F%2Fwww.google.com%2Fgenerate_204",
+		"https://accounts.google.com/bscframe",
+		"https://photos.google.com/u/0/",
+	} {
+		f.w.navigation(false, u)
+	}
+	if len(f.tripped) != 0 || f.confirms != 0 {
+		t.Fatalf("benign frames: tripped=%v confirms=%d", f.tripped, f.confirms)
+	}
+	for _, u := range []string{
+		"https://accounts.google.com/RotateCookiesPage?origin=x",
+		"https://accounts.google.com/ListAccounts",
+		"https://accounts.google.com/o/oauth2/iframe",
+		"https://accounts.google.com/ServiceLogin?passive=true",
+	} {
+		if err := childFrameStop(u); err != nil {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+}
+
+func TestChildFrameSignInTripsOnlyWhenConfirmed(t *testing.T) {
+	const signin = "https://accounts.google.com/v3/signin/identifier?continue=x"
+	confirmed := newWatcher(func(context.Context) error { return fmt.Errorf("%w (confirmed)", gperr.ErrSignedOut) })
+	confirmed.w.navigation(false, signin)
+	if len(confirmed.tripped) != 1 || !errors.Is(confirmed.tripped[0], gperr.ErrSignedOut) || confirmed.confirms != 1 {
+		t.Fatalf("confirmed: tripped=%v confirms=%d", confirmed.tripped, confirmed.confirms)
+	}
+	denied := newWatcher(func(context.Context) error { return nil })
+	denied.w.navigation(false, signin)
+	if len(denied.tripped) != 0 || denied.confirms != 1 {
+		t.Fatalf("not confirmed: tripped=%v confirms=%d", denied.tripped, denied.confirms)
+	}
+	// without a confirmer a child frame is never a trip
+	none := newWatcher(nil)
+	none.w.navigation(false, signin)
+	if len(none.tripped) != 0 {
+		t.Fatalf("no confirmer: %v", none.tripped)
+	}
+	// the other real paths are suspects, and a sorry page is a block
+	for u, want := range map[string]error{
+		"https://accounts.google.com/ServiceLogin?service=photos": gperr.ErrSignedOut,
+		"https://accounts.google.com/v3/signin/accountchooser":    gperr.ErrSignedOut,
+		"https://accounts.google.com/signin/v2/challenge/pwd":     gperr.ErrSignedOut,
+		"https://accounts.google.com/CheckCookie?continue=x":      gperr.ErrSignedOut,
+		"https://accounts.google.com/AccountChooser":              gperr.ErrSignedOut,
+		"https://www.google.com/sorry/index?continue=x":           gperr.ErrBlocked,
+	} {
+		if err := childFrameStop(u); !errors.Is(err, want) {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+}
+
+func TestMainFrameNavigationTripsAtOnce(t *testing.T) {
+	f := newWatcher(func(context.Context) error { return nil })
+	f.w.navigation(true, "https://accounts.google.com/v3/signin/accountchooser?x=1")
+	if len(f.tripped) != 1 || !errors.Is(f.tripped[0], gperr.ErrSignedOut) || f.confirms != 0 {
+		t.Fatalf("tripped=%v confirms=%d", f.tripped, f.confirms)
+	}
+	// through the event handler: the main frame is known by its id, or by its empty parent
+	g := newWatcher(nil)
+	g.w.handle(&page.EventFrameRequestedNavigation{FrameID: "main", URL: "https://accounts.google.com/v3/signin/accountchooser"})
+	g.w.handle(&page.EventFrameRequestedNavigation{FrameID: "child", URL: "https://accounts.google.com/v3/signin/accountchooser"})
+	if len(g.tripped) != 1 {
+		t.Fatalf("only the main frame trips without confirmation: %v", g.tripped)
+	}
+	h := newWatcher(nil)
+	h.w.handle(&page.EventFrameNavigated{Frame: &cdp.Frame{ID: "other", URL: "https://www.google.com/sorry/index"}})
+	if len(h.tripped) != 1 || !errors.Is(h.tripped[0], gperr.ErrBlocked) {
+		t.Fatalf("committed main-frame sorry page: %v", h.tripped)
 	}
 }

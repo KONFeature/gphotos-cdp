@@ -69,6 +69,8 @@ Failures and limits
   401/403) from the web endpoint, or a captcha, "unusual traffic" or sign-in page,
   stops the run at once: no retry and no backoff. The api engine also stops when
   nothing moved for 20 minutes.
+- The DOM engine ends with "blocked by Google" (not "login failed") on a captcha, sorry or
+  "unusual traffic" page, so a wrapper can tell the two apart.
 - On a fatal error the api engine writes only `error.png`; the dom engine also writes
   `error.html` with all scripts and hidden inputs stripped. Both files are mode 0600.
 - With `-headless` and no `GPHOTOS_EMAIL`, any accounts.google.com page during login

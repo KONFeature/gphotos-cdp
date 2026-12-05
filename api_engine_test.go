@@ -12,6 +12,7 @@ import (
 
 	"github.com/spraot/gphotos-cdp/internal/engine"
 	"github.com/spraot/gphotos-cdp/internal/gperr"
+	"github.com/spraot/gphotos-cdp/internal/gpweb"
 )
 
 func TestAPIWorkers(t *testing.T) {
@@ -224,5 +225,36 @@ func TestDiskAlmostFullUsesTheGivenLimit(t *testing.T) {
 	}
 	if !engine.DiskAlmostFull(dir, 1<<62) {
 		t.Error("a limit above any disk must report almost full")
+	}
+}
+
+type fakePageChecker struct {
+	check, session error
+	sessions       int
+}
+
+func (f *fakePageChecker) CheckPage(context.Context) error { return f.check }
+func (f *fakePageChecker) Session(context.Context) (gpweb.Session, error) {
+	f.sessions++
+	return gpweb.Session{}, f.session
+}
+
+func TestConfirmStop(t *testing.T) {
+	ctx := context.Background()
+	if err := confirmStop(ctx, &fakePageChecker{}); err != nil {
+		t.Errorf("a healthy tab and session confirm nothing: %v", err)
+	}
+	if err := confirmStop(ctx, &fakePageChecker{check: fmt.Errorf("%w: at accounts", gpweb.ErrSignedOut)}); !errors.Is(err, gperr.ErrSignedOut) {
+		t.Errorf("tab on a sign-in page: %v", err)
+	}
+	p := &fakePageChecker{check: &gpweb.ErrBlocked{Reason: "captcha"}}
+	if err := confirmStop(ctx, p); !errors.Is(err, gperr.ErrBlocked) || p.sessions != 0 {
+		t.Errorf("tab on a block page: %v (session reads %d)", err, p.sessions)
+	}
+	if err := confirmStop(ctx, &fakePageChecker{session: fmt.Errorf("%w: x", gpweb.ErrSignedOut)}); !errors.Is(err, gperr.ErrSignedOut) {
+		t.Errorf("session read says signed out: %v", err)
+	}
+	if err := confirmStop(ctx, &fakePageChecker{session: errors.New("target closed")}); err != nil {
+		t.Errorf("an unrelated read error is no confirmation: %v", err)
 	}
 }

@@ -86,6 +86,12 @@ type Config struct {
 	// Chrome interrupts a download, before the partial file is removed (removing it
 	// frees space and would hide the cause).
 	DiskLow func() bool
+	// ConfirmStop, if set, is asked when a child frame navigates to what looks like
+	// a sign-in or block page: it re-checks the main tab and the session and returns
+	// the stop error (gperr.ErrSignedOut / ErrBlocked) if one confirms, nil
+	// otherwise. Without it such a navigation is never a trip; main-frame
+	// navigations always are.
+	ConfirmStop func(context.Context) error
 	// After BackoffAfter consecutive failed fetches (default 3), each new
 	// fetch first waits BackoffBase, doubling per further failure up to BackoffMax.
 	BackoffAfter int

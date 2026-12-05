@@ -21,8 +21,12 @@ func TestStopErrorMapsTheSharedClassifier(t *testing.T) {
 	if err := stopError(gperr.ClassifyPage("https://www.google.com/sorry/index", "")); !errors.As(err, &b) {
 		t.Errorf("sorry page: %v", err)
 	}
-	if err := stopError(gperr.ClassifyPage("https://photos.google.com/", "unusual traffic from your network")); !errors.As(err, &b) {
+	if err := stopError(gperr.ClassifyPage("https://accounts.google.com/x", "unusual traffic from your network")); !errors.As(err, &b) {
 		t.Errorf("unusual traffic: %v", err)
+	}
+	// on photos.google.com the title is an album or photo name
+	if err := stopError(gperr.ClassifyPage("https://photos.google.com/album/AF1QipX", "unusual traffic")); err != nil {
+		t.Errorf("album title: %v", err)
 	}
 }
 

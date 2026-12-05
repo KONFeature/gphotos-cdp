@@ -10,7 +10,6 @@ import (
 
 	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
-	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 
@@ -46,23 +45,14 @@ func NewChrome(ctx context.Context, cfg Config) (*Manager, error) {
 	cfg.Trigger = func(tctx context.Context, rawURL string) error { return clickAnchor(ctx, tctx, rawURL) }
 	m := New(cfg)
 	chromedp.ListenBrowser(ctx, m.HandleEvent)
-	// Navigations of any frame of the tab (the page, and the hidden download
-	// iframes) to a sign-in, captcha or block page end the run before the page
-	// commits to them.
-	chromedp.ListenTarget(ctx, func(ev any) {
-		switch e := ev.(type) {
-		case *page.EventFrameRequestedNavigation:
-			if err := navigationStop(e.URL); err != nil {
-				m.Trip(err)
-			}
-		case *page.EventFrameNavigated:
-			if e.Frame != nil {
-				if err := navigationStop(e.Frame.URL); err != nil {
-					m.Trip(err)
-				}
-			}
-		}
-	})
+	// Navigations of the tab's frames to a sign-in, captcha or block page end the
+	// run before the page commits to them; see frameWatcher for the child frames.
+	mainID := cdp.FrameID("")
+	if c.Target != nil {
+		mainID = cdp.FrameID(c.Target.TargetID) // the main frame of a page target has the target's id
+	}
+	w := newFrameWatcher(ctx, mainID, m.Trip, cfg.ConfirmStop, cfg.Logger)
+	chromedp.ListenTarget(ctx, w.handle)
 	return m, nil
 }
 

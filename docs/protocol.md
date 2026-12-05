@@ -22,7 +22,14 @@ The implementation is `internal/gpweb` (core, no browser dependency) and `intern
   "login failed". One classifier (`gperr.ClassifyPage`) is used by the transport (before every request), the
   download clicks, the session checks and the frame navigation watcher. A response that is not a
   batchexecute answer is first checked against the page, and is a schema error only when the page is fine.
-  After an HTTP 400 (or an unreadable answer) the session values are read once more; a second failure stops.
+  After an HTTP 400 (or an unreadable answer) the session values are read once more; a second failure stops the run for the listing and albums, and fails only the items for
+  details, download targets and video URLs (the failure streak caps end the run if all are refused).
+  The page title only counts on accounts.google.* and google.*/sorry/ pages (on photos.google.com it is a
+  photo or album name). Frame navigations: the main frame going to a stop target trips at once; a child frame
+  only when its path is a real sign-in, challenge or block page (ServiceLogin without `passive=true`,
+  `/signin`, accountchooser, signinchooser, `/challenge`, `/CheckCookie`, `google.*/sorry/`) and then only
+  if a re-check of the main tab or a session read confirms it. The hidden accounts.google.com frames of normal
+  use (RotateCookiesPage, ListAccounts, o/oauth2/iframe, bscframe) are ignored and logged at debug level (path only).
 - The transport refuses anything that is not a same-origin `/_/<App>/data/batchexecute?` POST whose calls are
   all on the allowlist with an allowed payload (`gpweb.CheckRequest`), and bounds each request to 60 s.
   A passive `accounts.google.com/ServiceLogin?passive=true&continue=.../generate_204` sub-request on every

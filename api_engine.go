@@ -94,6 +94,31 @@ func fallbackCheck(ctx context.Context) error {
 	return gperr.ClassifyPage(st[0], st[1])
 }
 
+// pageChecker is the part of gpwebcdp.PageFetch that confirmStop uses.
+type pageChecker interface {
+	CheckPage(context.Context) error
+	Session(context.Context) (gpweb.Session, error)
+}
+
+// confirmStop is asked when a child frame went to a sign-in or block page: it
+// re-checks the main tab and does one session read, and returns the stop error
+// (gperr.ErrSignedOut / ErrBlocked) only when one of them confirms it. Any other
+// outcome, errors that are not stop errors included, is not a confirmation.
+func confirmStop(ctx context.Context, pf pageChecker) error {
+	err := pf.CheckPage(ctx)
+	if err == nil {
+		_, err = pf.Session(ctx)
+	}
+	var blocked *gpweb.ErrBlocked
+	switch {
+	case errors.As(err, &blocked):
+		return fmt.Errorf("%w (confirmed: %v)", gperr.ErrBlocked, err)
+	case errors.Is(err, gpweb.ErrSignedOut):
+		return fmt.Errorf("%w (confirmed: %v)", gperr.ErrSignedOut, err)
+	}
+	return nil
+}
+
 // fallbackPageCheck is replaced by tests that have no browser.
 var fallbackPageCheck = fallbackCheck
 
@@ -146,6 +171,7 @@ func (s *Session) runAPIEngine(ctx, startupCtx context.Context, workers int) (en
 		StallTimeout: 90 * time.Second,
 		Logger:       log.Logger,
 		DiskLow:      func() bool { return engine.DiskAlmostFull(s.downloadDir, cfg.MinFreeBytes) },
+		ConfirmStop:  func(c context.Context) error { return confirmStop(c, &gpwebcdp.PageFetch{Ctx: ctx}) },
 	})
 	if err != nil {
 		return sum, fmt.Errorf("%w: %w", errAPIUnavailable, err)
