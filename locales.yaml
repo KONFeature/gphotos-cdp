@@ -76,7 +76,7 @@ es:
   dateLabel:
     matchType: startsWith
     matchValue: "Fecha de realización:"
-  today: "Today"
+  today: "Hoy"
   yesterday: "Ayer"
   timeLabel:
     matchType: startsWith
@@ -144,7 +144,7 @@ es-419:
   dateLabel:
     matchType: startsWith
     matchValue: "Fecha de captura:"
-  today: "Today"
+  today: "Hoy"
   yesterday: "Ayer"
   timeLabel:
     matchType: startsWith

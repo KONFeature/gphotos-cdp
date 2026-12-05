@@ -1,7 +1,9 @@
 package main
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -112,5 +114,107 @@ func TestGetPhotoNodeSelector(t *testing.T) {
 	s = &Session{}
 	if got := s.getPhotoNodeSelector(); got != `a[href^="./photo/"]` {
 		t.Errorf("getPhotoNodeSelector() = %s", got)
+	}
+}
+
+func TestEmbeddedLocales(t *testing.T) {
+	parsed, err := parseLocales(embeddedLocales)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"en", "es", "es-419", "nl", "fr"} {
+		if _, ok := parsed[name]; !ok {
+			t.Errorf("built-in locales are missing %s", name)
+		}
+	}
+	if got := parsed["fr"].MoreOptionsLabel.MatchValue; got != "Plus d'options" {
+		t.Errorf("fr more options label = %q", got)
+	}
+	if len(parsed["fr"].ShortMonthNames) != 12 {
+		t.Errorf("fr short month names = %v", parsed["fr"].ShortMonthNames)
+	}
+}
+
+func TestMatchLocale(t *testing.T) {
+	available := map[string]GPhotosLocale{"en": {}, "es": {}, "es-419": {}, "fr": {}, "nl": {}, "pt": {}}
+	tests := []struct {
+		page string
+		want string
+		ok   bool
+	}{
+		{"fr", "fr", true},
+		{"fr-FR", "fr", true},
+		{"fr_CA", "fr", true},
+		{"FR", "fr", true},
+		{"pt-BR", "pt", true},
+		{"es", "es", true},
+		{"es-419", "es-419", true},
+		{"es-ES", "es", true},
+		{"en-GB", "en", true},
+		{"de-DE", "", false},
+		{"unknown", "", false},
+		{"", "", false},
+	}
+	for _, tt := range tests {
+		got, ok := matchLocale(tt.page, available)
+		if got != tt.want || ok != tt.ok {
+			t.Errorf("matchLocale(%q) = %q, %v; want %q, %v", tt.page, got, ok, tt.want, tt.ok)
+		}
+	}
+
+	// without a more specific entry, es-419 falls back to es; with one it is exact
+	if got, _ := matchLocale("es-419", map[string]GPhotosLocale{"es": {}}); got != "es" {
+		t.Errorf("es-419 without a dedicated entry = %q, want es", got)
+	}
+	// exact beats base language
+	if got, _ := matchLocale("pt-BR", map[string]GPhotosLocale{"pt": {}, "pt-BR": {}}); got != "pt-BR" {
+		t.Errorf("exact match should win, got %q", got)
+	}
+}
+
+func resetLocales(t *testing.T) {
+	t.Helper()
+	locales = make(map[string]GPhotosLocale)
+	t.Cleanup(func() { locales = make(map[string]GPhotosLocale) })
+}
+
+func TestInitLocalesFileOverridesAndExtends(t *testing.T) {
+	resetLocales(t)
+	file := filepath.Join(t.TempDir(), "extra.yaml")
+	content := "fr:\n  moreOptionsLabel:\n    matchType: equals\n    matchValue: \"Autres options\"\nde:\n  today: \"Heute\"\n"
+	if err := os.WriteFile(file, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GPHOTOS_LOCALE_FILE", file)
+	if err := initLocales(); err != nil {
+		t.Fatal(err)
+	}
+	if got := locales["fr"].MoreOptionsLabel.MatchValue; got != "Autres options" {
+		t.Errorf("file should override fr, got %q", got)
+	}
+	if locales["de"].Today != "Heute" {
+		t.Errorf("file should add de, got %+v", locales["de"])
+	}
+	if locales["en"].Today != "Today" || locales["nl"].SelectAllPhotosLabel.MatchValue != "Alle foto's van" {
+		t.Errorf("built-in locales should remain")
+	}
+}
+
+func TestInitLocalesBuiltinOnly(t *testing.T) {
+	resetLocales(t)
+	t.Setenv("GPHOTOS_LOCALE_FILE", "")
+	if err := initLocales(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := locales["fr"]; !ok {
+		t.Errorf("fr should be built in")
+	}
+}
+
+func TestInitLocalesMissingFileIsAnError(t *testing.T) {
+	resetLocales(t)
+	t.Setenv("GPHOTOS_LOCALE_FILE", filepath.Join(t.TempDir(), "nope.yaml"))
+	if err := initLocales(); err == nil {
+		t.Errorf("expected an error for an explicit missing file")
 	}
 }

@@ -1,10 +1,12 @@
 package main
 
 import (
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/rs/zerolog/log"
@@ -40,6 +42,24 @@ type GPhotosLocale struct {
 
 var locales map[string]GPhotosLocale = make(map[string]GPhotosLocale)
 
+// embeddedLocales is the built-in locale table. GPHOTOS_LOCALE_FILE (or a
+// locales.yaml next to the executable) overrides or extends it.
+//
+//go:embed locales.yaml
+var embeddedLocales []byte
+
+func parseLocales(data []byte) (map[string]GPhotosLocale, error) {
+	var parsed map[string]GPhotosLocale
+	if err := yaml.Unmarshal(data, &parsed); err != nil {
+		return nil, err
+	}
+	return parsed, nil
+}
+
+// readLocalesFromYAML adds the locales of the user-provided file, if any, to locales.
+// An entry of the file replaces the whole built-in entry of the same name (it is
+// not merged field by field), so a locale must be complete: copy the built-in
+// entry from locales.yaml and change what you need.
 func readLocalesFromYAML() error {
 	// If no filename is provided, use a default
 	filename := os.Getenv("GPHOTOS_LOCALE_FILE")
@@ -47,7 +67,6 @@ func readLocalesFromYAML() error {
 		filename = filepath.Join(filepath.Dir(os.Args[0]), "locales.yaml")
 	}
 
-	// Read the YAML file
 	data, err := os.ReadFile(filename)
 	if os.IsNotExist(err) && os.Getenv("GPHOTOS_LOCALE_FILE") == "" {
 		return nil
@@ -55,11 +74,9 @@ func readLocalesFromYAML() error {
 		return fmt.Errorf("error reading locales YAML file: %w", err)
 	}
 
-	// Parse the YAML
-	var parsedLocales map[string]GPhotosLocale
-	err = yaml.Unmarshal(data, &parsedLocales)
+	parsedLocales, err := parseLocales(data)
 	if err != nil {
-		return fmt.Errorf("error parsing locales YAML: %w", err)
+		return fmt.Errorf("error parsing locales YAML %s: %w", filename, err)
 	}
 
 	localeNames := make([]string, 0, len(parsedLocales))
@@ -68,112 +85,56 @@ func readLocalesFromYAML() error {
 		localeNames = append(localeNames, name)
 		log.Debug().Msgf("Loaded locale %s with values\n%v", name, locale)
 	}
-	log.Info().Msgf("Loaded locales: %s", strings.Join(localeNames, ", "))
+	sort.Strings(localeNames)
+	log.Info().Msgf("Loaded locales from %s: %s", filename, strings.Join(localeNames, ", "))
 
 	return nil
 }
 
 func initLocales() error {
-	// Get locale file path from env var
-	if err := readLocalesFromYAML(); err != nil {
-		return fmt.Errorf("error reading locales YAML file: %w", err)
+	builtin, err := parseLocales(embeddedLocales)
+	if err != nil {
+		return fmt.Errorf("error parsing built-in locales: %w", err)
+	}
+	for name, locale := range builtin {
+		locales[name] = locale
 	}
 
-	// If no English locale exists, set the default
-	if _, exists := locales["en"]; !exists {
-		locales["en"] = GPhotosLocale{
-			SelectAllPhotosLabel:            NodeLabelMatch{"startsWith", "Select all photos from"},
-			FileNameLabel:                   NodeLabelMatch{"startsWith", "Filename:"},
-			DateLabel:                       NodeLabelMatch{"startsWith", "Date taken:"},
-			Today:                           "Today",
-			Yesterday:                       "Yesterday",
-			TimeLabel:                       NodeLabelMatch{"startsWith", "Time taken:"},
-			TzLabel:                         NodeLabelMatch{"startsWith", "GMT"},
-			ViewPreviousPhotoMatch:          NodeLabelMatch{"equals", "View previous photo"},
-			MoreOptionsLabel:                NodeLabelMatch{"equals", "More options"},
-			DownloadLabel:                   NodeLabelMatch{"equals", "Download - Shift+D"},
-			DownloadOriginalLabel:           NodeLabelMatch{"equals", "Download original"},
-			OpenInfoMatch:                   NodeLabelMatch{"equals", "Open info"},
-			VideoStillProcessingDialogLabel: NodeLabelMatch{"startsWith", "Video still is processing"},
-			VideoStillProcessingStatusText:  "Video is still processing &amp; can be downloaded later",
-			NoWebpageFoundText:              "No webpage was found for the web address:",
-			ShortDayNames:                   []string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"},
-			LongDayNames:                    []string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"},
-			ShortMonthNames:                 []string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"},
-			NotNow:                          "Not now",
+	return readLocalesFromYAML()
+}
+
+// matchLocale picks the entry of available for the locale the page reports:
+// the exact name first (fr-FR, es-419), then the base language (fr-FR -> fr).
+// Case and "_" versus "-" don't matter.
+func matchLocale(pageLocale string, available map[string]GPhotosLocale) (string, bool) {
+	name := strings.ReplaceAll(strings.TrimSpace(pageLocale), "_", "-")
+	if name == "" {
+		return "", false
+	}
+	find := func(want string) (string, bool) {
+		if _, ok := available[want]; ok {
+			return want, true
 		}
-	}
-
-	if _, exists := locales["es"]; !exists {
-		locales["es"] = GPhotosLocale{
-			SelectAllPhotosLabel:            NodeLabelMatch{"startsWith", "Seleccionar todas las fotos desde"},
-			FileNameLabel:                   NodeLabelMatch{"startsWith", "Nombre del archivo:"},
-			DateLabel:                       NodeLabelMatch{"startsWith", "Fecha de realización:"},
-			Today:                           "Hoy",
-			Yesterday:                       "Ayer",
-			TimeLabel:                       NodeLabelMatch{"startsWith", "Tiempo empleado:"},
-			TzLabel:                         NodeLabelMatch{"startsWith", "GMT"},
-			ViewPreviousPhotoMatch:          NodeLabelMatch{"equals", "Ver la foto anterior"},
-			MoreOptionsLabel:                NodeLabelMatch{"equals", "Más opciones"},
-			DownloadLabel:                   NodeLabelMatch{"equals", "Descargar - Mayús + D"},
-			DownloadOriginalLabel:           NodeLabelMatch{"equals", "Download original"},
-			OpenInfoMatch:                   NodeLabelMatch{"equals", "Abrir información"},
-			VideoStillProcessingDialogLabel: NodeLabelMatch{"startsWith", "Video still is processing"},
-			VideoStillProcessingStatusText:  "Video is still processing &amp; can be downloaded later",
-			NoWebpageFoundText:              "No webpage was found for the web address:",
-			ShortDayNames:                   []string{"dom", "lun", "mar", "mié", "jue", "vie", "sáb"},
-			LongDayNames:                    []string{"domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"},
-			ShortMonthNames:                 []string{"ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic"},
+		// deterministic among case variants
+		var found []string
+		for key := range available {
+			if strings.EqualFold(key, want) {
+				found = append(found, key)
+			}
 		}
-	}
-
-	if _, exists := locales["es-419"]; !exists {
-		locales["es-419"] = GPhotosLocale{
-			SelectAllPhotosLabel:            NodeLabelMatch{"startsWith", "Seleccionar todas las fotos desde"},
-			FileNameLabel:                   NodeLabelMatch{"startsWith", "Nombre del archivo:"},
-			DateLabel:                       NodeLabelMatch{"startsWith", "Fecha de captura:"},
-			Today:                           "Hoy",
-			Yesterday:                       "Ayer",
-			TimeLabel:                       NodeLabelMatch{"startsWith", "Tiempo utilizado:"},
-			TzLabel:                         NodeLabelMatch{"startsWith", "GMT"},
-			ViewPreviousPhotoMatch:          NodeLabelMatch{"equals", "Ver foto anterior"},
-			MoreOptionsLabel:                NodeLabelMatch{"equals", "Más opciones"},
-			DownloadLabel:                   NodeLabelMatch{"equals", "Descargar - Mayús+D"},
-			DownloadOriginalLabel:           NodeLabelMatch{"equals", "Download original"},
-			OpenInfoMatch:                   NodeLabelMatch{"equals", "Abrir información"},
-			VideoStillProcessingDialogLabel: NodeLabelMatch{"startsWith", "Video still is processing"},
-			VideoStillProcessingStatusText:  "Video is still processing &amp; can be downloaded later",
-			NoWebpageFoundText:              "No webpage was found for the web address:",
-			ShortDayNames:                   []string{"dom", "lun", "mar", "mié", "jue", "vie", "sáb"},
-			LongDayNames:                    []string{"domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"},
-			ShortMonthNames:                 []string{"ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"},
+		if len(found) == 0 {
+			return "", false
 		}
+		sort.Strings(found)
+		return found[0], true
 	}
-
-	if _, exists := locales["nl"]; !exists {
-		locales["nl"] = GPhotosLocale{
-			SelectAllPhotosLabel:            NodeLabelMatch{"startsWith", "Alle foto's van"},
-			FileNameLabel:                   NodeLabelMatch{"startsWith", "Bestandsnaam:"},
-			DateLabel:                       NodeLabelMatch{"startsWith", "Fotodatum:"},
-			Today:                           "Vandaag",
-			Yesterday:                       "Gisteren",
-			TimeLabel:                       NodeLabelMatch{"startsWith", "Tijdsduur:"},
-			TzLabel:                         NodeLabelMatch{"startsWith", "GMT"},
-			ViewPreviousPhotoMatch:          NodeLabelMatch{"equals", "Vorige foto bekijken"},
-			MoreOptionsLabel:                NodeLabelMatch{"equals", "Meer opties"},
-			DownloadLabel:                   NodeLabelMatch{"equals", "Downloaden - Shift+D"},
-			DownloadOriginalLabel:           NodeLabelMatch{"equals", "Download original"},
-			OpenInfoMatch:                   NodeLabelMatch{"equals", "Info openen"},
-			VideoStillProcessingDialogLabel: NodeLabelMatch{"startsWith", "Video still is processing"},
-			VideoStillProcessingStatusText:  "Video is still processing &amp; can be downloaded later",
-			NoWebpageFoundText:              "No webpage was found for the web address:",
-			ShortDayNames:                   []string{"zo", "ma", "di", "wo", "do", "vr", "za"},
-			LongDayNames:                    []string{"zondag", "maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag"},
-			ShortMonthNames:                 []string{"jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"},
-		}
+	if key, ok := find(name); ok {
+		return key, true
 	}
-
-	return nil
+	if base, _, found := strings.Cut(name, "-"); found && base != "" {
+		return find(base)
+	}
+	return "", false
 }
 
 func getAriaLabelSelector(matcher NodeLabelMatch) string {

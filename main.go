@@ -202,14 +202,15 @@ func main() {
 		log.Fatal().Msgf("failed to get locale: %v", err)
 	}
 
-	initLocales()
-	_loc, exists := locales[locale]
-	if !exists {
+	if err := initLocales(); err != nil {
+		log.Fatal().Msgf("failed to load locales: %v", err)
+	}
+	if localeName, ok := matchLocale(locale, locales); !ok {
 		log.Warn().Msgf("your Google account is using unsupported locale %s, this is likely to cause issues. Please change account language to English (en) or another supported locale", locale)
 		loc = locales["en"]
 	} else {
-		log.Info().Msgf("using locale %s", locale)
-		loc = _loc
+		log.Info().Msgf("using locale %s (page language: %s)", localeName, locale)
+		loc = locales[localeName]
 	}
 
 	if err := chromedp.Run(startupCtx,
