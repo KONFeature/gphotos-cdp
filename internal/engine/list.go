@@ -67,7 +67,7 @@ func ListAlbums(ctx context.Context, src Source, out io.Writer) (int, error) {
 	}
 	enc := json.NewEncoder(out)
 	for i, a := range albums {
-		if err := enc.Encode(albumLine{Key: a.Key, Title: a.Title, Count: a.Count, Shared: a.Shared}); err != nil {
+		if err := enc.Encode(albumLine(a)); err != nil {
 			return i, err
 		}
 	}

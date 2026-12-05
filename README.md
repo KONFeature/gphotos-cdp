@@ -22,6 +22,22 @@ gphotos-cdp -dev -dldir photos -album 1234567890ABCDEF
 gphotos-cdp -h
 ```
 
+Engines
+--------
+
+`-engine auto|api|dom` (default `auto`). The `api` engine lists the library, diffs it
+with the download directory and downloads the missing originals through Chrome's
+download manager, `-workers` (default 4, max 8) at a time. `auto` uses it and falls
+back to the per-item `dom` engine for the whole run if the api cannot be used.
+
+- Files, mtimes and `<id>/` folders are the same as the dom engine's. Metadata goes to
+  `<dldir>/.meta/<id>.json` (`-sidecars=false` to disable).
+- Failed items are skipped and listed in `<dldir>/.failed`; the run stops after
+  `-maxfailures` consecutive failures. `-n`, `-from`, `-to` and `-album` work.
+- `-list` and `-albums` print JSON lines (items / albums) and download nothing.
+- `-removed` writes `<dldir>/.removed` (ids no longer in the library) after a complete
+  library listing. Nothing is ever deleted.
+
 Failures and limits
 --------
 

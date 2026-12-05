@@ -54,6 +54,8 @@ import (
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/kb"
 
+	"github.com/spraot/gphotos-cdp/internal/dlmgr"
+
 	"slices"
 
 	"github.com/rs/zerolog"
@@ -80,6 +82,11 @@ var (
 	batchSizeFlag   = flag.Int("batchsize", 0, "number of photos to download in one batch")
 	execPathFlag    = flag.String("execpath", "", "path to Chrome/Chromium binary to use")
 	maxFailuresFlag = flag.Int("maxfailures", 5, "stop the sync with an error after this many consecutive items failed to download (failed items are skipped and listed in <dldir>/.failed)")
+	engineFlag      = flag.String("engine", engineAuto, "sync engine: auto (api, falling back to dom for the whole run if the api cannot be used), api, or dom (per-item browser automation)")
+	sidecarsFlag    = flag.Bool("sidecars", true, "api engine: write <dldir>/.meta/<id>.json metadata files")
+	listFlag        = flag.Bool("list", false, "api engine: print the items (-from/-to/-album/-n apply) as JSON lines and exit, without downloading")
+	albumsFlag      = flag.Bool("albums", false, "api engine: print the albums as JSON lines and exit")
+	dlTriggerFlag   = flag.String("dltrigger", string(dlmgr.TriggerNavigate), "api engine: how a helper tab starts a download: navigate or anchor")
 )
 
 const gphotosUrl = "https://photos.google.com"
@@ -134,7 +141,25 @@ func main() {
 	}
 	zerolog.SetGlobalLevel(level)
 	if !*jsonLogFlag {
-		log.Logger = log.Output(zerolog.ConsoleWriter{Out: os.Stdout, TimeFormat: time.TimeOnly})
+		logOut := os.Stdout
+		if *listFlag || *albumsFlag {
+			logOut = os.Stderr // stdout carries the JSON lines
+		}
+		log.Logger = log.Output(zerolog.ConsoleWriter{Out: logOut, TimeFormat: time.TimeOnly})
+	}
+	switch *engineFlag {
+	case engineAuto, engineAPI, engineDOM:
+	default:
+		log.Fatal().Msgf("-engine must be auto, api or dom, got %q", *engineFlag)
+	}
+	if (*listFlag || *albumsFlag) && *engineFlag == engineDOM {
+		log.Fatal().Msg("-list and -albums need the api engine")
+	}
+	if *listFlag && *albumsFlag {
+		log.Fatal().Msg("only one of -list and -albums can be used")
+	}
+	if *dlTriggerFlag != string(dlmgr.TriggerNavigate) && *dlTriggerFlag != string(dlmgr.TriggerAnchor) {
+		log.Fatal().Msgf("-dltrigger must be navigate or anchor, got %q", *dlTriggerFlag)
 	}
 	if (!*devFlag && *profileFlag == "") && *headlessFlag {
 		log.Fatal().Msg("-headless only allowed in dev mode or if -profile dir is set")
@@ -198,6 +223,16 @@ func main() {
 	if err := s.login(startupCtx); err != nil {
 		log.Fatal().Msgf("login failed: %v", err)
 	}
+
+	if *engineFlag != engineDOM {
+		workers := apiWorkers(flagWasSet("workers"), *workersFlag)
+		err := s.runAPIEngine(ctx, startupCtx, workers)
+		if !s.handleAPIResult(ctx, *engineFlag, err) {
+			log.Info().Msg("Done")
+			return
+		}
+	}
+	s.startDownloadListener(ctx)
 
 	locale, err := s.getLocale(startupCtx)
 	if err != nil {
@@ -568,9 +603,26 @@ func (s *Session) NewWindow() (context.Context, context.CancelFunc) {
 		panic(err)
 	}
 
-	startDownloadListener(ctx, s.newDownloadChan)
-
 	return ctx, cancel
+}
+
+// flagWasSet reports whether the flag was given on the command line.
+func flagWasSet(name string) bool {
+	set := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+// startDownloadListener starts routing the browser's download events to the
+// DOM engine's workers. It is separate from NewWindow so that the api engine,
+// which has its own download manager, does not leave this one competing for
+// the events.
+func (s *Session) startDownloadListener(ctx context.Context) {
+	startDownloadListener(ctx, s.newDownloadChan)
 }
 
 func (s *Session) Shutdown() {
