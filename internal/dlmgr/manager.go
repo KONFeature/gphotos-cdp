@@ -63,6 +63,9 @@ type Config struct {
 	Dir          string        // where Chrome writes <GUID> files (the download tmp dir)
 	Slots        int           // concurrent downloads (default 4)
 	StartTimeout time.Duration // trigger to downloadWillBegin (default 60s)
+	// StartGate bounds how long one start (click until downloadWillBegin) may
+	// keep the other starts waiting (default 15s, at most StartTimeout).
+	StartGate    time.Duration
 	StallTimeout time.Duration // no new bytes for this long cancels the download (default 90s)
 	// MinBytesPerWindow: a download that received fewer bytes than this in a
 	// whole StallTimeout window is cancelled, so a trickle cannot hold a slot
@@ -134,7 +137,11 @@ type earlyEvent struct {
 type Manager struct {
 	cfg   Config
 	slots chan struct{}
-	pwu   chan struct{} // at most one pwu request in flight: its redirect target is matched by pattern
+	// startMu serialises "click -> downloadWillBegin": a second anchor click in
+	// the same frame cancels a navigation that has not committed yet (the
+	// download is silently lost).
+	startMu sync.Mutex
+	pwu     chan struct{} // at most one pwu request in flight: its redirect target is matched by pattern
 
 	mu       sync.Mutex
 	pending  map[*download]struct{} // triggered, no downloadWillBegin matched yet
@@ -162,6 +169,9 @@ func New(cfg Config) *Manager {
 	}
 	if cfg.StallTimeout <= 0 {
 		cfg.StallTimeout = 90 * time.Second
+	}
+	if cfg.StartGate <= 0 {
+		cfg.StartGate = 15 * time.Second
 	}
 	if cfg.MinBytesPerWindow <= 0 {
 		cfg.MinBytesPerWindow = 64 << 10
@@ -336,15 +346,42 @@ func (m *Manager) backoff(ctx context.Context) error {
 	}
 }
 
+// startSerialised runs the trigger and holds the start gate until the browser
+// reported the download (or StartGate passed): clicks that overlap lose
+// downloads.
+func (m *Manager) startSerialised(ctx context.Context, d *download) error {
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+	tctx, cancel := context.WithTimeout(ctx, m.cfg.StartTimeout)
+	err := m.cfg.Trigger(tctx, d.req.URL)
+	cancel()
+	if err != nil {
+		return err
+	}
+	gate := min(m.cfg.StartGate, m.cfg.StartTimeout)
+	timer := time.NewTimer(gate)
+	defer timer.Stop()
+	for {
+		if snap, closed := m.snapshot(d); closed || snap.state != statePending {
+			return nil
+		}
+		select {
+		case <-d.notify:
+		case <-timer.C:
+			return nil
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
 func (m *Manager) fetch(ctx context.Context, req Request, pwu bool) (Result, error) {
 	d := &download{req: req, pwu: pwu, notify: make(chan struct{}, 1)}
 	if err := m.register(d); err != nil {
 		return Result{}, err
 	}
 
-	tctx, cancel := context.WithTimeout(ctx, m.cfg.StartTimeout)
-	err := m.cfg.Trigger(tctx, req.URL)
-	cancel()
+	err := m.startSerialised(ctx, d)
 	if err != nil {
 		m.abort(d)
 		if ctx.Err() != nil {

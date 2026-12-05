@@ -33,6 +33,9 @@ func newFake(t *testing.T, cfg Config) *fakeChrome {
 	t.Helper()
 	f := &fakeChrome{t: t, dir: t.TempDir()}
 	cfg.Dir = f.dir
+	if cfg.StartGate == 0 {
+		cfg.StartGate = time.Millisecond // most tests trigger several downloads before any begins
+	}
 	cfg.Trigger = func(ctx context.Context, url string) error {
 		n := f.cur.Add(1)
 		for {
@@ -600,4 +603,39 @@ func TestCloseCancelsActiveDownloads(t *testing.T) {
 	if _, err := f.m.Fetch(context.Background(), Request{URL: urlB}); !errors.Is(err, ErrClosed) {
 		t.Errorf("fetch after close: %v", err)
 	}
+}
+
+func TestStartsAreSerialisedUntilTheBrowserReportsTheDownload(t *testing.T) {
+	f := newFake(t, Config{Slots: 3, StartGate: 5 * time.Second})
+	ctx := context.Background()
+	chA := fetchAsync(f, ctx, urlA)
+	waitFor(t, "first trigger", func() bool { return f.triggeredCount() == 1 })
+	chB := fetchAsync(f, ctx, urlB)
+	time.Sleep(150 * time.Millisecond)
+	if f.triggeredCount() != 1 {
+		t.Fatal("a second click was made before the first download began")
+	}
+	f.write("g1", "A")
+	f.begin("g1", urlA, "a.jpg")
+	f.complete("g1", "A")
+	waitFor(t, "second trigger", func() bool { return f.triggeredCount() == 2 })
+	f.write("g2", "B")
+	f.begin("g2", urlB, "b.jpg")
+	f.complete("g2", "B")
+	for _, ch := range []<-chan fetchOut{chA, chB} {
+		if out := <-ch; out.err != nil {
+			t.Fatal(out.err)
+		}
+	}
+}
+
+func TestLostClickDoesNotBlockTheOthersForever(t *testing.T) {
+	f := newFake(t, Config{Slots: 2, StartGate: 100 * time.Millisecond, StartTimeout: 5 * time.Second})
+	ctx := context.Background()
+	chA := fetchAsync(f, ctx, urlA)
+	waitFor(t, "first trigger", func() bool { return f.triggeredCount() == 1 })
+	chB := fetchAsync(f, ctx, urlB)
+	waitFor(t, "second trigger after the gate", func() bool { return f.triggeredCount() == 2 })
+	_ = chA
+	_ = chB
 }
