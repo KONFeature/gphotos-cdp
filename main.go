@@ -101,6 +101,7 @@ var errItemDeadline = errors.New("timeout processing item")
 // Bounds for single steps of the per-item flow, so one stuck item fails fast.
 const photoDataReadTimeout = 10 * time.Second
 const itemDeadline = 30 * time.Minute
+const stillProcessingPollInterval = time.Second
 
 // wrapStepError adds what failed to err. A deadline exceeded in a bounded step
 // is an item-level problem and is mapped to errCouldNotLoadPhoto, which skips the item.
@@ -1380,13 +1381,30 @@ func (s *Session) startDownload(ctx context.Context, log zerolog.Logger, imageId
 
 	log.Trace().Msgf("requesting download from tab %s", chromedp.FromContext(ctx).Target.TargetID)
 
-	for {
-		// Checking for gphotos warning that this video can't be downloaded (no known solution)
+	// Checking for gphotos warning that this video can't be downloaded (no known
+	// solution). It scans the page, so it runs about once per second, not on every wakeup.
+	checkStillProcessing := func() error {
 		if err := s.checkForStillProcessing(ctx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
-			return NewDownload{}, nil, fmt.Errorf("error checking for still processing, %w", err)
+			return fmt.Errorf("error checking for still processing, %w", err)
 		}
+		return nil
+	}
+	if err := checkStillProcessing(); err != nil {
+		return NewDownload{}, nil, err
+	}
+	stillProcessingTicker := time.NewTicker(stillProcessingPollInterval)
+	defer stillProcessingTicker.Stop()
 
+	for {
+		// Block until something happens (no busy polling): the download event,
+		// a timer, the once-per-second check, or cancellation.
 		select {
+		case <-ctx.Done():
+			return NewDownload{}, nil, ctx.Err()
+		case <-stillProcessingTicker.C:
+			if err := checkStillProcessing(); err != nil {
+				return NewDownload{}, nil, err
+			}
 		case <-requestTimer.C:
 			if err := requestDownload(ctx, log, isOriginal, hasOriginal); err != nil {
 				if isOriginal || !errors.Is(err, errCouldNotPressDownloadButton) {
@@ -1417,11 +1435,7 @@ func (s *Session) startDownload(ctx context.Context, log zerolog.Logger, imageId
 			log.Trace().Msgf("downloadChan: %v", newDownload)
 			log.Debug().Int64("duration", time.Since(start).Milliseconds()).Str("GUID", newDownload.GUID).Msgf("download started")
 			return newDownload, newDownload.progressChan, nil
-		default:
-			time.Sleep(50 * time.Millisecond)
 		}
-
-		log.Trace().Msgf("checking download start status")
 	}
 }
 
