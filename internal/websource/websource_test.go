@@ -252,3 +252,15 @@ func TestArchivedFlagReachesEveryTarget(t *testing.T) {
 		t.Errorf("%+v", got["AF1QipTESTARCHIVEDedited"])
 	}
 }
+
+func TestAlbumOnlyVideoSkipsVrseUb(t *testing.T) {
+	f := &fakeTransport{}
+	s := newSource(f)
+	got, err := s.DownloadTargets(context.Background(), []engine.Item{{Key: "AF1QipTESTscopedvid", FileName: "v.mp4", IsVideo: true, Album: "AF1QipTESTalbum1"}})
+	if err != nil || len(got["AF1QipTESTscopedvid"]) != 1 || got["AF1QipTESTscopedvid"][0].Resolve == nil {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if len(f.rpcs) != 0 {
+		t.Errorf("rpcs %v", f.rpcs)
+	}
+}

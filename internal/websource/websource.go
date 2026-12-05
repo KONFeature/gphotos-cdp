@@ -135,9 +135,14 @@ func (s *Source) Details(ctx context.Context, keys []string) (map[string]engine.
 // by the worker right before its download, through Target.Resolve.
 func (s *Source) DownloadTargets(ctx context.Context, items []engine.Item) (map[string][]engine.Target, error) {
 	// One lookup per context: the library, and each album for album-only items.
-	// Videos are looked up too: only the archived flag is wanted from them.
+	// Videos are looked up too: only the archived flag is wanted from them. Not
+	// in an album context: VrseUb refuses album-scoped video keys (code 5), and
+	// pLFTfd does not need it.
 	photoKeys := map[string][]string{}
 	for _, it := range items {
+		if it.IsVideo && it.Album != "" {
+			continue
+		}
 		photoKeys[it.Album] = append(photoKeys[it.Album], it.Key)
 	}
 	infos := map[string]gpweb.Info{}
@@ -160,7 +165,7 @@ func (s *Source) DownloadTargets(ctx context.Context, items []engine.Item) (map[
 	for _, it := range items {
 		key := it.Key
 		in, ok := infos[key]
-		if !ok {
+		if !ok && !(it.IsVideo && it.Album != "") {
 			return nil, fmt.Errorf("no item info for %s", key)
 		}
 		if it.IsVideo {
