@@ -40,29 +40,32 @@ func checkAllowed(rpc string, data any) error {
 	case RPCTimeline, RPCDetails, RPCAlbums, RPCAlbumItems:
 		return nil
 	case RPCItemInfo:
-		// exactly the two shapes the page sends: [key,null,null,1] (library) and
-		// [key,albumKey,null,1,null,null,null,[1]] (inside an album)
+		// exactly the three shapes the page sends: [key,null,null,1] (library),
+		// [key,albumKey,null,1,null,null,null,[1]] (inside an album) and
+		// [key,null,shareKey,null,albumKey,null,null,[1]] (a shared album opened through its
+		// share link: the page's /share/<albumKey>/photo/<key>?key=<shareKey> view)
 		var got []any
 		if err := roundTrip(data, &got); err != nil || (len(got) != 4 && len(got) != 8) {
-			return &ErrNotAllowed{rpc, "payload must be [key,null,null,1] or [key,albumKey,null,1,null,null,null,[1]]"}
+			return &ErrNotAllowed{rpc, "payload must be one of the three shapes the page sends"}
 		}
 		if k, ok := got[0].(string); !ok || !mediaKeyRE.MatchString(k) {
 			return &ErrNotAllowed{rpc, "payload[0] must be a media key"}
 		}
-		if got[2] != nil || !reflect.DeepEqual(got[3], 1.0) {
-			return &ErrNotAllowed{rpc, "payload[2] must be null and payload[3] 1"}
-		}
-		if len(got) == 4 {
-			if got[1] != nil {
-				return &ErrNotAllowed{rpc, "payload[1] must be null in the library shape"}
+		isKey := func(v any) bool { k, ok := v.(string); return ok && mediaKeyRE.MatchString(k) }
+		switch {
+		case len(got) == 4:
+			if got[1] != nil || got[2] != nil || !reflect.DeepEqual(got[3], 1.0) {
+				return &ErrNotAllowed{rpc, "the library shape is [key,null,null,1]"}
 			}
-			return nil
-		}
-		if a, ok := got[1].(string); !ok || !mediaKeyRE.MatchString(a) {
-			return &ErrNotAllowed{rpc, "payload[1] must be an album key in the album shape"}
-		}
-		if got[4] != nil || got[5] != nil || got[6] != nil || !reflect.DeepEqual(got[7], []any{1.0}) {
-			return &ErrNotAllowed{rpc, "payload[4..7] must be null,null,null,[1]"}
+		case got[1] != nil: // inside an album
+			if !isKey(got[1]) || got[2] != nil || !reflect.DeepEqual(got[3], 1.0) ||
+				got[4] != nil || got[5] != nil || got[6] != nil || !reflect.DeepEqual(got[7], []any{1.0}) {
+				return &ErrNotAllowed{rpc, "the album shape is [key,albumKey,null,1,null,null,null,[1]]"}
+			}
+		default: // shared album through its share link
+			if !isKey(got[2]) || got[3] != nil || !isKey(got[4]) || got[5] != nil || got[6] != nil || !reflect.DeepEqual(got[7], []any{1.0}) {
+				return &ErrNotAllowed{rpc, "the share shape is [key,null,shareKey,null,albumKey,null,null,[1]]"}
+			}
 		}
 		return nil
 	case RPCUploadList:

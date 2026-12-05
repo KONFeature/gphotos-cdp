@@ -2,6 +2,7 @@ package gpweb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -284,18 +285,37 @@ func (c *Client) ItemInfoInAlbum(ctx context.Context, albumKey string, keys []st
 	return c.itemInfo(ctx, albumKey, keys)
 }
 
+// ItemInfoInShare is ItemInfo for the items of a shared album opened through its share link
+// (the page's /share/<albumKey>/photo/<key>?key=<shareKey> view). This is the only lookup
+// the server answers for other people's photos that are not in the library: the answer
+// carries the download URL the page's own Download uses, in DownloadURL. It may be a zip
+// (a motion photo: a video-downloads URL). Only DownloadURL and Key are set.
+func (c *Client) ItemInfoInShare(ctx context.Context, albumKey, shareKey string, keys []string) (map[string]Info, error) {
+	if albumKey == "" || shareKey == "" {
+		return nil, errors.New("gpweb: ItemInfoInShare needs an album key and a share key")
+	}
+	return c.lookupInfo(ctx, keys, func(k string) any {
+		return []any{k, nil, shareKey, nil, albumKey, nil, nil, []any{1}}
+	}, parseShareInfo)
+}
+
 func (c *Client) itemInfo(ctx context.Context, albumKey string, keys []string) (map[string]Info, error) {
+	return c.lookupInfo(ctx, keys, func(k string) any {
+		// the page sends [key, null, null, 1] in the library view and
+		// [key, albumKey, null, 1, null, null, null, [1]] inside an album
+		if albumKey != "" {
+			return []any{k, albumKey, nil, 1, nil, nil, nil, []any{1}}
+		}
+		return []any{k, nil, nil, 1}
+	}, parseInfo)
+}
+
+func (c *Client) lookupInfo(ctx context.Context, keys []string, payload func(key string) any, parse func(json.RawMessage) (Info, error)) (map[string]Info, error) {
 	out := make(map[string]Info, len(keys))
 	for _, chunk := range chunks(keys, c.BatchSize) {
 		calls := make([]Call, len(chunk))
 		for i, k := range chunk {
-			// the page sends [key, null, null, 1] in the library view and
-			// [key, albumKey, null, 1, null, null, null, [1]] inside an album
-			data := []any{k, nil, nil, 1}
-			if albumKey != "" {
-				data = []any{k, albumKey, nil, 1, nil, nil, nil, []any{1}}
-			}
-			calls[i] = Call{RPC: RPCItemInfo, Data: data, ID: strconv.Itoa(i + 1)}
+			calls[i] = Call{RPC: RPCItemInfo, Data: payload(k), ID: strconv.Itoa(i + 1)}
 		}
 		m, err := c.do(ctx, calls)
 		if err != nil {
@@ -306,7 +326,7 @@ func (c *Client) itemInfo(ctx context.Context, albumKey string, keys []string) (
 			if !ok || len(r.ErrCode) > 0 || r.Payload == nil {
 				return nil, &ErrRPC{RPC: RPCItemInfo, Code: r.ErrCode}
 			}
-			in, err := parseInfo(r.Payload)
+			in, err := parse(r.Payload)
 			if err != nil {
 				return nil, err
 			}

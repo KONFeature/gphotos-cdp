@@ -658,3 +658,66 @@ func TestUnreadableResponseIsCheckedAgainstTheTabFirst(t *testing.T) {
 		t.Errorf("got %v sessions=%d", err, ft.sessions)
 	}
 }
+
+func TestVrseUbShareShapeIsAllowedExactly(t *testing.T) {
+	k, a, s := "AF1QipTESTscoped", "AF1QipTESTalbum1", "ShareKeyTEST0123456789"
+	if err := checkAllowed(RPCItemInfo, []any{k, nil, s, nil, a, nil, nil, []any{1}}); err != nil {
+		t.Fatalf("the page's share shape refused: %v", err)
+	}
+	for name, p := range map[string]any{
+		"no share key":    []any{k, nil, nil, nil, a, nil, nil, []any{1}},
+		"bad share key":   []any{k, nil, "a b", nil, a, nil, nil, []any{1}},
+		"no album":        []any{k, nil, s, nil, nil, nil, nil, []any{1}},
+		"album in slot 1": []any{k, a, s, nil, a, nil, nil, []any{1}},
+		"flag in slot 3":  []any{k, nil, s, 1, a, nil, nil, []any{1}},
+		"junk slot 5":     []any{k, nil, s, nil, a, 1, nil, []any{1}},
+		"wrong tail":      []any{k, nil, s, nil, a, nil, nil, []any{2}},
+		"short":           []any{k, nil, s, nil, a},
+		"bad item key":    []any{"x", nil, s, nil, a, nil, nil, []any{1}},
+		"numeric album":   []any{k, nil, s, nil, 5, nil, nil, []any{1}},
+		"extra element":   []any{k, nil, s, nil, a, nil, nil, []any{1}, 1},
+	} {
+		if err := checkAllowed(RPCItemInfo, p); err == nil {
+			t.Errorf("%s: allowed", name)
+		}
+	}
+}
+
+func shareInfoPayload(key, url string) []any {
+	// the item block of the share view has another layout than the library's: only [0][0] and [1] are read
+	return []any{[]any{key, []any{"thumb", 4000.0, 3000.0}, nil, nil, nil, nil, nil, nil, nil, nil, map[string]any{"146008172": []any{}}}, url}
+}
+
+func TestItemInfoInShareSendsThePagesShareViewPayload(t *testing.T) {
+	var got string
+	c, _ := newClient(t, func(rpc string, calls []callIn) string {
+		got = string(calls[0].Data)
+		return wrap(t, rpc, []string{"1"}, []any{shareInfoPayload("AF1QipTESTscoped", "https://lh3.googleusercontent.com/pw/AAAA=s0-d-ip")})
+	})
+	in, err := c.ItemInfoInShare(context.Background(), "AF1QipTESTalbum1", "ShareKeyTEST0123456789", []string{"AF1QipTESTscoped"})
+	if err != nil || in["AF1QipTESTscoped"].DownloadURL != "https://lh3.googleusercontent.com/pw/AAAA=s0-d-ip" {
+		t.Fatalf("%+v %v", in, err)
+	}
+	if got != `["AF1QipTESTscoped",null,"ShareKeyTEST0123456789",null,"AF1QipTESTalbum1",null,null,[1]]` {
+		t.Errorf("payload %s", got)
+	}
+	for _, args := range [][2]string{{"", "s"}, {"AF1QipTESTalbum1", ""}} {
+		if _, err := c.ItemInfoInShare(context.Background(), args[0], args[1], []string{"AF1QipTESTscoped"}); err == nil {
+			t.Errorf("%v accepted", args)
+		}
+	}
+}
+
+func TestParseShareInfoRefusesOddAnswers(t *testing.T) {
+	for name, p := range map[string]any{
+		"no url":       []any{[]any{"AF1QipTESTscoped"}, nil},
+		"http url":     shareInfoPayload("AF1QipTESTscoped", "http://x/y"),
+		"url missing":  []any{[]any{"AF1QipTESTscoped"}},
+		"key not text": []any{[]any{5.0}, "https://x/y"},
+	} {
+		raw, _ := json.Marshal(p)
+		if _, err := parseShareInfo(raw); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

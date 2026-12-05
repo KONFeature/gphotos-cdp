@@ -303,6 +303,30 @@ func parseInfo(raw json.RawMessage) (Info, error) {
 	return in, nil
 }
 
+// parseShareInfo reads the answer to the share-link shape of VrseUb: the item key at
+// [0][0] and the page's download URL at [1] (lh3 =s0-d-ip for a photo, a
+// video-downloads URL for a zip of a motion photo). The layout of the item block
+// differs from the library's, so nothing else is read.
+func parseShareInfo(raw json.RawMessage) (Info, error) {
+	var in Info
+	r, err := root(RPCItemInfo, raw)
+	if err != nil {
+		return in, err
+	}
+	if in.Key, err = r.at(0).at(0).str(); err != nil {
+		return in, err
+	}
+	u, err := r.at(1).str()
+	if err != nil {
+		return in, err
+	}
+	if !strings.HasPrefix(u, "https://") {
+		return in, r.at(1).bad("https download URL")
+	}
+	in.DownloadURL = u
+	return in, nil
+}
+
 func parseAlbumRow(n node) (Album, error) {
 	var a Album
 	var err error
