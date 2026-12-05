@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -186,5 +187,39 @@ func getAriaLabelSelector(matcher NodeLabelMatch) string {
 	} else if matcher.MatchType == "endsWith" {
 		eq = "$="
 	}
-	return fmt.Sprintf("[aria-label%s\"%s\"]", eq, matcher.MatchValue)
+	return "[aria-label" + eq + cssString(matcher.MatchValue) + "]"
+}
+
+// cssString returns s as a quoted CSS string, for use as a value in an
+// attribute selector such as [aria-label="..."].
+func cssString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '"' || r == '\\':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r == 0:
+			b.WriteRune('\uFFFD')
+		case r < 0x20 || r == 0x7f:
+			// hex escape; the trailing space ends it
+			fmt.Fprintf(&b, "\\%x ", r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// jsString returns s as a JavaScript string literal (double quoted, with quotes,
+// backslashes and control characters escaped), for interpolating Go strings into scripts.
+func jsString(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil {
+		// json.Marshal cannot fail on a string
+		panic(err)
+	}
+	return string(b)
 }

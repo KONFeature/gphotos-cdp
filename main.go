@@ -562,8 +562,8 @@ func (s *Session) login(ctx context.Context) error {
 					email := os.Getenv("GPHOTOS_EMAIL")
 					var clicked bool
 					js := `(() => {
-						const want = ` + strconv.Quote(email) + `;
-						let el = want ? document.querySelector('[data-identifier="' + want + '"]') : null;
+						const want = ` + jsString(email) + `;
+						let el = want ? document.querySelector('[data-identifier="' + CSS.escape(want) + '"]') : null;
 						if (!el) el = document.querySelector('[data-identifier]');
 						if (!el && want) {
 							const li = Array.from(document.querySelectorAll('li')).find(n => n.textContent && n.textContent.includes(want));
@@ -594,7 +594,7 @@ func (s *Session) login(ctx context.Context) error {
 					if strings.EqualFold(profileindex, "") {
 						profileindex = "0"
 					}
-					if err := chromedp.Click(`div[data-profileindex="`+profileindex+`"]`, chromedp.ByQuery).Do(ctx); err != nil {
+					if err := chromedp.Click(`div[data-profileindex=`+cssString(profileindex)+`]`, chromedp.ByQuery).Do(ctx); err != nil {
 						return err
 					}
 					time.Sleep(tick)
@@ -764,7 +764,7 @@ func (s *Session) firstNav(ctx context.Context) (err error) {
 		dateNodesClassName := ""
 		for range 20 {
 			chromedp.Evaluate(`
-				document.querySelector('`+getAriaLabelSelector(loc.SelectAllPhotosLabel)+`').parentNode.childNodes[1].childNodes[0].childNodes[0].childNodes[0].className
+				document.querySelector(`+jsString(getAriaLabelSelector(loc.SelectAllPhotosLabel))+`).parentNode.childNodes[1].childNodes[0].childNodes[0].childNodes[0].className
 				`, &dateNodesClassName).Do(ctx)
 			if dateNodesClassName != "" {
 				break
@@ -1112,7 +1112,7 @@ func requestDownload(ctx context.Context, log zerolog.Logger, original bool, has
 					// Wait for more options menu to appear
 					if !foundDownloadButton {
 						// Open more options dialog
-						if err := chromedp.Evaluate(`[...document.querySelectorAll('`+moreOptionsSelector+`')].pop()?.click()`, nil).Do(ctx); err != nil {
+						if err := chromedp.Evaluate(`[...document.querySelectorAll(`+jsString(moreOptionsSelector)+`)].pop()?.click()`, nil).Do(ctx); err != nil {
 							return fmt.Errorf("could not open 'more options' dialog due to %w", err)
 						}
 					}
@@ -1127,7 +1127,7 @@ func requestDownload(ctx context.Context, log zerolog.Logger, original bool, has
 				}),
 				chromedp.ActionFunc(func(ctx context.Context) error {
 					if hasOriginal != nil {
-						return chromedp.Evaluate(`!!document.querySelector('`+originalSelector+`')`, hasOriginal).Do(ctx)
+						return chromedp.Evaluate(`!!document.querySelector(`+jsString(originalSelector)+`)`, hasOriginal).Do(ctx)
 					}
 					return nil
 				}),
@@ -1321,7 +1321,7 @@ func (s *Session) getPhotoData(ctx context.Context, log zerolog.Logger, imageId 
 				if err := chromedp.Run(clickCtx,
 					target.ActivateTarget(chromedp.FromContext(ctx).Target.TargetID),
 					chromedp.Sleep(10*time.Millisecond),
-					chromedp.EvaluateAsDevTools(`document.querySelector('[data-p*="`+imageId+`"] `+getAriaLabelSelector(loc.OpenInfoMatch)+`')?.click()`, nil)); err != nil {
+					chromedp.EvaluateAsDevTools(`document.querySelector(`+jsString(`[data-p*=`+cssString(imageId)+`] `+getAriaLabelSelector(loc.OpenInfoMatch))+`)?.click()`, nil)); err != nil {
 					return wrapStepError("could not click on info button", err)
 				}
 			}
@@ -1472,7 +1472,7 @@ func (*Session) checkForStillProcessing(ctx context.Context) error {
 		}
 	} else {
 		// The second check only works for backup method (not requestDownload)
-		if err := chromedp.Evaluate("document.body?.textContent.indexOf('"+loc.VideoStillProcessingStatusText+"') >= 0", &isStillProcessing).Do(ctx); err != nil {
+		if err := chromedp.Evaluate("document.body?.textContent.indexOf("+jsString(loc.VideoStillProcessingStatusText)+") >= 0", &isStillProcessing).Do(ctx); err != nil {
 			return err
 		}
 		if isStillProcessing {
@@ -1481,7 +1481,7 @@ func (*Session) checkForStillProcessing(ctx context.Context) error {
 		}
 		if !isStillProcessing {
 			// Sometimes Google returns a different error, check for that too
-			if err := chromedp.Evaluate("document.body?.textContent.indexOf('"+loc.NoWebpageFoundText+"') >= 0", &isStillProcessing).Do(ctx); err != nil {
+			if err := chromedp.Evaluate("document.body?.textContent.indexOf("+jsString(loc.NoWebpageFoundText)+") >= 0", &isStillProcessing).Do(ctx); err != nil {
 				return err
 			}
 		}
@@ -2476,7 +2476,7 @@ func (s *Session) checkForRemovedFiles(ctx context.Context) error {
 			imageId := deleted[i]
 			var resp int
 			if err := chromedp.Run(ctx,
-				chromedp.Evaluate(`new Promise((res) => fetch('`+s.getPhotoUrl(imageId)+`').then(x => res(x.status)));`, &resp,
+				chromedp.Evaluate(`new Promise((res) => fetch(`+jsString(s.getPhotoUrl(imageId))+`).then(x => res(x.status)));`, &resp,
 					func(p *cdpruntime.EvaluateParams) *cdpruntime.EvaluateParams {
 						return p.WithAwaitPromise(true)
 					}),
@@ -2577,7 +2577,7 @@ func startDownloadListener(ctx context.Context, newDownloadChan chan NewDownload
 }
 
 func getContentOfFirstVisibleNodeScript(sel string, imageId string) string {
-	return fmt.Sprintf(`[...document.querySelectorAll('[data-p*="%s"] %s')].filter(x => x.checkVisibility()).map(x => x.textContent)[0] || ''`, imageId, sel)
+	return fmt.Sprintf(`[...document.querySelectorAll(%s)].filter(x => x.checkVisibility()).map(x => x.textContent)[0] || ''`, jsString(`[data-p*=`+cssString(imageId)+`] `+sel))
 }
 
 func (s *Session) dirHasFiles(imageId string) (bool, error) {
@@ -2606,7 +2606,7 @@ func (s *Session) dirHasFiles(imageId string) (bool, error) {
 }
 
 func (s *Session) getPhotoNodeSelector() string {
-	return fmt.Sprintf(`a[href^=".%s/photo/"]`, s.albumPath)
+	return `a[href^=` + cssString("."+s.albumPath+"/photo/") + `]`
 }
 
 // compiled year regex
