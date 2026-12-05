@@ -1,5 +1,5 @@
 // Package sidecar writes the per-item metadata files <dldir>/.meta/<id>.json.
-// They live outside the <id>/ folders on purpose: the homelab hard-links every
+// They live outside the <id>/ folders on purpose: a wrapper script hard-links every
 // file of <id>/ into the user's photo folder.
 package sidecar
 

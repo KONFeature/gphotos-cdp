@@ -36,3 +36,44 @@ func TestClassifyLocation(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyPage(t *testing.T) {
+	signedOut := []struct{ loc, title string }{
+		{"https://accounts.google.com/v3/signin/identifier", ""},
+		{"https://accounts.google.com/", ""},
+		{"https://accounts.google.fr/signin", ""},
+		{"https://photos.google.com/x/accountchooser", ""},
+		{"https://x.example/signinchooser", ""},
+		{"https://x.example/signin/challenge/dp", ""},
+		{"https://x.example/ServiceLogin?passive=true", ""},
+		{"https://photos.google.com/", "Verify it's you"},
+	}
+	for _, c := range signedOut {
+		if err := ClassifyPage(c.loc, c.title); !errors.Is(err, ErrSignedOut) {
+			t.Errorf("%q %q: %v", c.loc, c.title, err)
+		}
+	}
+	blocked := []struct{ loc, title string }{
+		{"https://www.google.com/sorry/index?continue=x", ""},
+		{"https://www.google.fr/sorry/index", ""},
+		{"https://www.google.com/recaptcha/api2/anchor", ""},
+		{"https://www.recaptcha.net/x", ""},
+		{"https://photos.google.com/", "Our systems have detected unusual traffic"},
+	}
+	for _, c := range blocked {
+		if err := ClassifyPage(c.loc, c.title); !errors.Is(err, ErrBlocked) {
+			t.Errorf("%q %q: %v", c.loc, c.title, err)
+		}
+	}
+	for _, c := range []struct{ loc, title string }{
+		{"https://photos.google.com/", "Google Photos"},
+		{"https://photos.google.com/photo/AF1QipX", ""},
+		{"https://www.google.com/photos/about/", "Google Photos"},
+		{"", ""},
+		{"about:blank", ""},
+	} {
+		if err := ClassifyPage(c.loc, c.title); err != nil {
+			t.Errorf("%q %q classified as %v", c.loc, c.title, err)
+		}
+	}
+}
