@@ -757,7 +757,11 @@ func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
 		req := dlmgr.Request{URL: t.URL, ExpectName: t.FileName, AnyExt: t.IsEdited || t.Loose}
 		switch {
 		case t.IsArchive:
+			// A motion photo comes as a zip (iPhone: the photo and its .mov) or as
+			// the photo alone, the video inside it (Samsung). Its size is unknown
+			// either way: the exact name is the check.
 			req.ExpectName, req.AnyExt = archiveName, false
+			req.AltName, req.AltAnyExt = t.FileName, t.Loose
 		case !t.IsEdited && !t.Loose:
 			// The details give the size of the original: exact for the original of
 			// an edited item, a plain photo and a video. The edited version's size
@@ -786,6 +790,9 @@ func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
 			discardAll()
 			return 0, fmt.Errorf("%w: a zip is only supported as the single file of an item", errUnsupportedZip)
 		}
+	}
+	if archive && results[0].SuggestedFilename != archiveName {
+		archive = false // the photo alone: saved as is
 	}
 	var names []string
 	var err error

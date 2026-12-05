@@ -248,6 +248,35 @@ func TestLibraryLivePhotoZipIsExtractedLikeAnAlbumOne(t *testing.T) {
 	}
 }
 
+// A Samsung motion photo: the zip URL serves the photo alone (the video is inside it).
+func TestMotionPhotoServedAsThePhotoAloneIsSavedAsIs(t *testing.T) {
+	dldir := t.TempDir()
+	k := ids(1)
+	src := newSource(day(k[0], 1))
+	zipURL := "https://video-downloads.googleusercontent.com/ZIPZIPZIP"
+	src.targets = func(Item) []Target { return []Target{{URL: zipURL, FileName: "20240101_120000.jpg", IsArchive: true}} }
+	dl := newDL(t, dldir)
+	dl.suggested[zipURL] = "20240101_120000.jpg"
+	dl.content = map[string][]byte{zipURL: []byte("jpeg with a video inside")}
+	sum, err := Run(context.Background(), quietCfg(dldir, src, dl))
+	if err != nil || sum.Downloaded != 1 || sum.Failed != 0 {
+		t.Fatalf("%+v %v", sum, err)
+	}
+	if r := dl.requests[0]; r.ExpectName != "Photos.zip" || r.AltName != "20240101_120000.jpg" || r.AltAnyExt || r.ExpectSize != 0 {
+		t.Errorf("request %+v", r)
+	}
+	p := filepath.Join(dldir, k[0], "20240101_120000.jpg")
+	if readFile(t, p) != "jpeg with a video inside" {
+		t.Error("photo not published as is")
+	}
+	if st, err := os.Stat(p); err != nil || !st.ModTime().Equal(day(k[0], 1).MTime()) {
+		t.Errorf("mtime: %v %v", st, err)
+	}
+	if left := dl.tmpLeft(t); len(left) != 0 {
+		t.Errorf("tmp not clean: %v", left)
+	}
+}
+
 func TestZipOfAnotherNameFailsTheItem(t *testing.T) {
 	sum, _, dir := libraryZipRun(t, "IMG_0001.HEIC", map[string]string{"IMG_7777.jpg": "x", "IMG_7777.mov": "y"}, nil)
 	if sum.Failed != 1 || sum.Downloaded != 0 || exists(dir) {

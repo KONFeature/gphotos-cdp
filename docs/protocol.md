@@ -214,4 +214,6 @@ Observed in December 2026 on a shared album opened through the page's own UI pat
   The engine's `VrseUb[1]` download announces the same name, so nothing better is served: the name is checked by stem only.
 - An iPhone live photo (`IMG_0001.HEIC`): `video-downloads.googleusercontent.com/<token>?authuser=0`, announced `Photos.zip`, holding
   `IMG_0001.jpg` and `IMG_0001.mov`.
+- A Samsung motion photo (`20240101_120000.jpg`): its `VrseUb[1]` is also a `video-downloads.googleusercontent.com` URL, but
+  the download announces the photo's own name and is the jpeg alone (the video is embedded in it). Seen in the nightly sync.
 - No rpc besides the usual `VrseUb` (`[key,null,null,1,null,null,null,[1]]`) is sent around the download.

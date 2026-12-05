@@ -114,6 +114,11 @@ type Request struct {
 	// AnyExt ignores the extension in that comparison (an edited photo may
 	// come in another format than the original).
 	AnyExt bool
+	// AltName is a second name Chrome may announce instead of ExpectName,
+	// compared the same way but with AltAnyExt for the extension (a motion photo
+	// comes as a zip, or as the photo alone with the video inside it). Empty: none.
+	AltName   string
+	AltAnyExt bool
 	// ExpectSize is the exact size in bytes of the file; 0 disables the check.
 	ExpectSize int64
 }
@@ -745,7 +750,8 @@ func (m *Manager) onBegin(guid, rawURL, suggested string) {
 	match.guid = guid
 	match.suggested = suggested
 	match.state = stateBegun
-	if match.req.ExpectName != "" && !namesMatch(match.req.ExpectName, suggested, match.req.AnyExt) {
+	if match.req.ExpectName != "" && !namesMatch(match.req.ExpectName, suggested, match.req.AnyExt) &&
+		(match.req.AltName == "" || !namesMatch(match.req.AltName, suggested, match.req.AltAnyExt)) {
 		match.state = stateMismatch // the waiting fetch cancels it and fails
 	}
 	m.byGUID[guid] = match

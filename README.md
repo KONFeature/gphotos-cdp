@@ -48,7 +48,9 @@ back to the per-item `dom` engine for the whole run if the api cannot be used.
   photo cannot be resolved (no share key, or the server refuses) it fails like any
   other item and is also counted as `album_unfetchable` in the summary.
   A live (motion) photo, in the library or in an album, comes as a zip of a still and
-  a video: both are extracted into the item's folder (the zip is not kept). A HEIC photo
+  a video: both are extracted into the item's folder (the zip is not kept). A Samsung
+  motion photo comes from the same kind of URL as the photo alone (the video is inside
+  the jpeg): it is saved as is, checked by its exact name. A HEIC photo
   is served by Google as a jpeg of the same name: it is saved under the announced `.jpg`
   name, as the page's own download does. An edited live photo is not supported and fails
   the item (not counted in the failure streak).

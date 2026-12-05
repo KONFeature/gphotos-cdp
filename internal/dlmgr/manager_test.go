@@ -373,6 +373,13 @@ func TestNameMismatchFailsAndCancels(t *testing.T) {
 		{Request{URL: urlB, ExpectName: "IMG_1.heic"}, "IMG_1.jpg", false},
 		{Request{URL: urlB, ExpectName: "IMG_1.jpg"}, "download", false},
 		{Request{URL: urlB, ExpectName: "IMG_1.jpg"}, "", false},
+		// a motion photo: the zip, or the photo alone
+		{Request{URL: urlB, ExpectName: "Photos.zip", AltName: "IMG_1.jpg"}, "Photos.zip", true},
+		{Request{URL: urlB, ExpectName: "Photos.zip", AltName: "IMG_1.jpg"}, "IMG_1.jpg", true},
+		{Request{URL: urlB, ExpectName: "Photos.zip", AltName: "IMG_1.jpg"}, "IMG_2.jpg", false},
+		{Request{URL: urlB, ExpectName: "Photos.zip", AltName: "IMG_1.heic"}, "IMG_1.jpg", false},
+		{Request{URL: urlB, ExpectName: "Photos.zip", AltName: "IMG_1.heic", AltAnyExt: true}, "IMG_1.jpg", true},
+		{Request{URL: urlB, ExpectName: "Photos.zip", AltName: "IMG_1.heic", AltAnyExt: true}, "Photos.jpg", false},
 	} {
 		out := run(c.req, c.got)
 		if (out.err == nil) != c.want {
