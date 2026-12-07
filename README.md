@@ -43,9 +43,9 @@ back to the per-item `dom` engine for the whole run if the api cannot be used.
   their dedup key. Items of a shared album that are not in your library (other
   people's photos and videos) are saved under their album-scoped key. Photos are
   resolved like the page does when a shared album is opened through its share link
-  (the album's share key comes from the album list); a motion photo comes as a zip of
+  (the album's share key comes from the album list; an album the account joined has none, and the page then sends none); a motion photo comes as a zip of
   a still and a video, which is extracted into the item's folder. If an album-only
-  photo cannot be resolved (no share key, or the server refuses) it fails like any
+  photo cannot be resolved (the server refuses the lookup) it fails like any
   other item and is also counted as `album_unfetchable` in the summary.
   A live (motion) photo, in the library or in an album, comes as a zip of a still and
   a video: both are extracted into the item's folder (the zip is not kept). A Samsung

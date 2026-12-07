@@ -290,12 +290,19 @@ func (c *Client) ItemInfoInAlbum(ctx context.Context, albumKey string, keys []st
 // the server answers for other people's photos that are not in the library: the answer
 // carries the download URL the page's own Download uses, in DownloadURL. It may be a zip
 // (a motion photo: a video-downloads URL). Only DownloadURL and Key are set.
+//
+// shareKey is empty for an album the account joined: its /share/<albumKey> page has no
+// ?key= and the page then sends a null share key slot.
 func (c *Client) ItemInfoInShare(ctx context.Context, albumKey, shareKey string, keys []string) (map[string]Info, error) {
-	if albumKey == "" || shareKey == "" {
-		return nil, errors.New("gpweb: ItemInfoInShare needs an album key and a share key")
+	if albumKey == "" {
+		return nil, errors.New("gpweb: ItemInfoInShare needs an album key")
+	}
+	var share any
+	if shareKey != "" {
+		share = shareKey
 	}
 	return c.lookupInfo(ctx, keys, func(k string) any {
-		return []any{k, nil, shareKey, nil, albumKey, nil, nil, []any{1}}
+		return []any{k, nil, share, nil, albumKey, nil, nil, []any{1}}
 	}, parseShareInfo)
 }
 

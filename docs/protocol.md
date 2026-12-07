@@ -217,3 +217,11 @@ Observed in December 2026 on a shared album opened through the page's own UI pat
 - A Samsung motion photo (`20240101_120000.jpg`): its `VrseUb[1]` is also a `video-downloads.googleusercontent.com` URL, but
   the download announces the photo's own name and is the jpeg alone (the video is embedded in it). Seen in the nightly sync.
 - No rpc besides the usual `VrseUb` (`[key,null,null,1,null,null,null,[1]]`) is sent around the download.
+
+### Albums the account joined (no share key)
+
+Observed December 2026 on `/share/<albumKey>` (no `?key=`) of an album whose `Z5xsfc` row has no `[11]{72930366}[5]`:
+the page lists the album with `snAcKc` `[albumKey,null,null,null,0]`, and on opening a photo (`/share/<albumKey>/photo/<key>`) sends
+`VMNXxc` `[[key],[albumKey]]` and `VrseUb` `[key,null,null,null,albumKey,null,null,[1]]`: the share-link shape with a **null** share key slot.
+The answer has the share layout (`[0][0]` key, `[1]` download URL); Shift+D downloads it from `photos.fife.usercontent.google.com/pw/<token>=s0-d-I?authuser=0`
+(the name of the photo, a jpeg). No share key exists anywhere in the page's requests.

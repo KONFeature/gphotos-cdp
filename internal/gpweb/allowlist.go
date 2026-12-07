@@ -66,10 +66,11 @@ func checkAllowed(rpc string, data any) error {
 		}
 		return nil
 	case RPCItemInfo:
-		// exactly the three shapes the page sends: [key,null,null,1] (library),
+		// exactly the shapes the page sends: [key,null,null,1] (library),
 		// [key,albumKey,null,1,null,null,null,[1]] (inside an album) and
-		// [key,null,shareKey,null,albumKey,null,null,[1]] (a shared album opened through its
-		// share link: the page's /share/<albumKey>/photo/<key>?key=<shareKey> view)
+		// [key,null,shareKey|null,null,albumKey,null,null,[1]] (a shared album opened through
+		// its share link, /share/<albumKey>/photo/<key>?key=<shareKey>, or an album the account
+		// joined, /share/<albumKey>/photo/<key> with no key: the share key slot is null)
 		var got []any
 		if err := roundTrip(data, &got); err != nil || (len(got) != 4 && len(got) != 8) {
 			return &ErrNotAllowed{rpc, "payload must be one of the three shapes the page sends"}
@@ -88,9 +89,9 @@ func checkAllowed(rpc string, data any) error {
 				got[4] != nil || got[5] != nil || got[6] != nil || !reflect.DeepEqual(got[7], []any{1.0}) {
 				return &ErrNotAllowed{rpc, "the album shape is [key,albumKey,null,1,null,null,null,[1]]"}
 			}
-		default: // shared album through its share link
-			if !isKey(got[2]) || got[3] != nil || !isKey(got[4]) || got[5] != nil || got[6] != nil || !reflect.DeepEqual(got[7], []any{1.0}) {
-				return &ErrNotAllowed{rpc, "the share shape is [key,null,shareKey,null,albumKey,null,null,[1]]"}
+		default: // shared or joined album, in the page's /share/ view
+			if (got[2] != nil && !isKey(got[2])) || got[3] != nil || !isKey(got[4]) || got[5] != nil || got[6] != nil || !reflect.DeepEqual(got[7], []any{1.0}) {
+				return &ErrNotAllowed{rpc, "the share shape is [key,null,shareKey|null,null,albumKey,null,null,[1]]"}
 			}
 		}
 		return nil

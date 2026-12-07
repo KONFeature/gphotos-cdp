@@ -692,8 +692,11 @@ func TestVrseUbShareShapeIsAllowedExactly(t *testing.T) {
 	if err := checkAllowed(RPCItemInfo, []any{k, nil, s, nil, a, nil, nil, []any{1}}); err != nil {
 		t.Fatalf("the page's share shape refused: %v", err)
 	}
+	if err := checkAllowed(RPCItemInfo, []any{k, nil, nil, nil, a, nil, nil, []any{1}}); err != nil {
+		t.Fatalf("the page's joined-album shape refused: %v", err)
+	}
 	for name, p := range map[string]any{
-		"no share key":    []any{k, nil, nil, nil, a, nil, nil, []any{1}},
+		"no album at all": []any{k, nil, nil, nil, nil, nil, nil, []any{1}},
 		"bad share key":   []any{k, nil, "a b", nil, a, nil, nil, []any{1}},
 		"no album":        []any{k, nil, s, nil, nil, nil, nil, []any{1}},
 		"album in slot 1": []any{k, a, s, nil, a, nil, nil, []any{1}},
@@ -729,10 +732,15 @@ func TestItemInfoInShareSendsThePagesShareViewPayload(t *testing.T) {
 	if got != `["AF1QipTESTscoped",null,"ShareKeyTEST0123456789",null,"AF1QipTESTalbum1",null,null,[1]]` {
 		t.Errorf("payload %s", got)
 	}
-	for _, args := range [][2]string{{"", "s"}, {"AF1QipTESTalbum1", ""}} {
-		if _, err := c.ItemInfoInShare(context.Background(), args[0], args[1], []string{"AF1QipTESTscoped"}); err == nil {
-			t.Errorf("%v accepted", args)
-		}
+	if _, err := c.ItemInfoInShare(context.Background(), "", "s", []string{"AF1QipTESTscoped"}); err == nil {
+		t.Error("no album accepted")
+	}
+	// a joined album has no share key: the page sends null in that slot
+	if _, err := c.ItemInfoInShare(context.Background(), "AF1QipTESTalbum1", "", []string{"AF1QipTESTscoped"}); err != nil {
+		t.Fatal(err)
+	}
+	if got != `["AF1QipTESTscoped",null,null,null,"AF1QipTESTalbum1",null,null,[1]]` {
+		t.Errorf("joined payload %s", got)
 	}
 }
 

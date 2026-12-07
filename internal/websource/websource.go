@@ -281,7 +281,7 @@ func withAuthUser(raw string) string {
 }
 
 // shareKey returns the share key of an album (the key= of its /share/ link), read from the
-// album list once.
+// album list once; "" for an album without one (joined albums).
 func (s *Source) shareKey(ctx context.Context, album string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -307,11 +307,9 @@ func (s *Source) shareKey(ctx context.Context, album string) (string, error) {
 		}
 		s.shares = shares
 	}
-	k, ok := s.shares[album]
-	if !ok {
-		return "", fmt.Errorf("%w: the album has no share key in the album list", engine.ErrAlbumPhotoUnfetchable)
-	}
-	return k, nil
+	// An album the account joined has no share key in the list: its photos are asked for
+	// without one, as the page's /share/<albumKey>/photo/<key> view does.
+	return s.shares[album], nil
 }
 
 // Albums implements engine.Source.

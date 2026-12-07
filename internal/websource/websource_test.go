@@ -64,7 +64,7 @@ func (f *fakeTransport) Post(_ context.Context, _, body string) (int, string, er
 			_ = json.Unmarshal([]byte(data), &k)
 			f.vrseuPayloads = append(f.vrseuPayloads, data)
 			key := k[0].(string)
-			if len(k) == 8 && k[2] != nil { // the share-link shape of a shared album
+			if len(k) == 8 && k[4] != nil { // the share-link shape of a shared album
 				if f.refuseShare {
 					entries = append(entries, []any{"wrb.fr", rpc, nil, nil, nil, []any{5.0}, id})
 					continue
@@ -357,12 +357,19 @@ func TestAlbumOnlyPhotoIsResolvedWithTheShareLinkShape(t *testing.T) {
 	}
 }
 
-func TestAlbumOnlyPhotoWithoutShareKeyOrRefusedIsUnfetchable(t *testing.T) {
-	noKey := newSource(&fakeTransport{albums: []any{shareAlbumRow("AF1QipTESTother01", "ShareKeyTEST0123456789")}})
-	_, err := noKey.DownloadTargets(context.Background(), []engine.Item{{Key: "AF1QipTESTplain01", FileName: "a.jpg", Album: "AF1QipTESTalbum1"}})
-	if !errors.Is(err, engine.ErrAlbumPhotoUnfetchable) {
-		t.Errorf("album without a share key: %v", err)
+func TestJoinedAlbumPhotoIsAskedForWithoutAShareKey(t *testing.T) {
+	f := &fakeTransport{albums: []any{shareAlbumRow("AF1QipTESTother01", "ShareKeyTEST0123456789")}}
+	got, err := newSource(f).DownloadTargets(context.Background(), []engine.Item{{Key: "AF1QipTESTplain01", FileName: "a.jpg", Album: "AF1QipTESTalbum1"}})
+	if err != nil || len(got["AF1QipTESTplain01"]) != 1 || !strings.HasSuffix(got["AF1QipTESTplain01"][0].URL, "authuser=0") {
+		t.Fatalf("%+v %v", got, err)
 	}
+	if len(f.vrseuPayloads) != 1 || f.vrseuPayloads[0] != `["AF1QipTESTplain01",null,null,null,"AF1QipTESTalbum1",null,null,[1]]` {
+		t.Errorf("payloads %v", f.vrseuPayloads)
+	}
+}
+
+func TestAlbumOnlyPhotoRefusedIsUnfetchable(t *testing.T) {
+	var err error
 	refused := newSource(&fakeTransport{albums: []any{shareAlbumRow("AF1QipTESTalbum1", "ShareKeyTEST0123456789")}, refuseShare: true})
 	_, err = refused.DownloadTargets(context.Background(), []engine.Item{{Key: "AF1QipTESTplain01", FileName: "a.jpg", Album: "AF1QipTESTalbum1"}})
 	if !errors.Is(err, engine.ErrAlbumPhotoUnfetchable) {
