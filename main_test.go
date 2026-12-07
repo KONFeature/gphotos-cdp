@@ -265,3 +265,19 @@ func TestDOMStopPagesAreToldApart(t *testing.T) {
 		t.Error("a photos page is no stop page")
 	}
 }
+
+func TestSplitAlbumFlag(t *testing.T) {
+	for _, c := range []struct{ flag, typ, path, id string }{
+		{"AF1QipTESTalbum1", "album", "/album/AF1QipTESTalbum1", "AF1QipTESTalbum1"},
+		{"AF1QipTESTalbum1", "share", "/share/AF1QipTESTalbum1", "AF1QipTESTalbum1"},
+		{"share/AF1QipTESTalbum1", "album", "/share/AF1QipTESTalbum1", "AF1QipTESTalbum1"},
+		{"album/AF1QipTESTalbum1", "album", "/album/AF1QipTESTalbum1", "AF1QipTESTalbum1"},
+		{"u/1/share/AF1QipTESTalbum1", "album", "/u/1/share/AF1QipTESTalbum1", "AF1QipTESTalbum1"},
+		{"/share/AF1QipTESTalbum1/", "album", "/share/AF1QipTESTalbum1", "AF1QipTESTalbum1"},
+	} {
+		path, id := splitAlbumFlag(c.flag, c.typ)
+		if path != c.path || id != c.id {
+			t.Errorf("%q: got %q %q", c.flag, path, id)
+		}
+	}
+}

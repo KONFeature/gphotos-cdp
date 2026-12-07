@@ -480,20 +480,25 @@ func domStopError(err error) error {
 	return nil
 }
 
+// splitAlbumFlag turns -album (an id, or "<type>/<id>" as in the album's URL, maybe
+// with "u/<n>/" before it) and -albumtype into the album's URL path and its bare id.
+func splitAlbumFlag(flag, albumType string) (path, id string) {
+	flag = strings.Trim(flag, "/")
+	i := strings.LastIndex(flag, "/")
+	if i == -1 {
+		return "/" + albumType + "/" + flag, flag
+	}
+	return "/" + flag, flag[i+1:]
+}
+
 func NewSession() (*Session, error) {
 	albumPath := ""
 	userPath := ""
 	if *albumIdFlag != "" {
-		i := strings.LastIndex(*albumIdFlag, "/")
-		if i != -1 {
-			if *albumTypeFlag != "album" {
-				log.Warn().Msgf("-albumtype argument is ignored because it looks like given album ID already contains a type: %v", *albumIdFlag)
-			}
-			albumPath = "/" + *albumIdFlag
-			*albumIdFlag = albumPath[i+1:]
-		} else {
-			albumPath = "/" + *albumTypeFlag + "/" + *albumIdFlag
+		if strings.Contains(*albumIdFlag, "/") && *albumTypeFlag != "album" {
+			log.Warn().Msgf("-albumtype argument is ignored because it looks like given album ID already contains a type: %v", *albumIdFlag)
 		}
+		albumPath, *albumIdFlag = splitAlbumFlag(*albumIdFlag, *albumTypeFlag)
 	}
 	if strings.HasPrefix(albumPath, "/u/") {
 		a := strings.Index(albumPath[3:], "/")
