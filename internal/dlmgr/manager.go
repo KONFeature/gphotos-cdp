@@ -119,8 +119,41 @@ type Request struct {
 	// comes as a zip, or as the photo alone with the video inside it). Empty: none.
 	AltName   string
 	AltAnyExt bool
-	// ExpectSize is the exact size in bytes of the file; 0 disables the check.
+	// ExpectSize is the exact size in bytes of the file; 0 disables the check. It is
+	// not applied to a file accepted under another extension (AnyExt: a converted
+	// file) or under AltName.
 	ExpectSize int64
+	// AllowUnnamed accepts a download Chrome announces as "download" (the response
+	// named no file it could use), only with ExpectSize set: the size is then the check.
+	AllowUnnamed bool
+}
+
+// unnamed is the name Chrome announces when the response gives none it can use.
+func unnamed(suggested string) bool { return suggested == "" || suggested == "download" }
+
+// acceptName is the begin-time name check of a request.
+func (r Request) acceptName(suggested string) bool {
+	switch {
+	case r.ExpectName == "":
+		return true
+	case namesMatch(r.ExpectName, suggested, r.AnyExt):
+		return true
+	case r.AltName != "" && namesMatch(r.AltName, suggested, r.AltAnyExt):
+		return true
+	}
+	return r.AllowUnnamed && r.ExpectSize > 0 && unnamed(suggested)
+}
+
+// sizeToCheck is the size the completed file must have: ExpectSize, unless the file
+// was accepted as a converted one (another extension) or under AltName.
+func (r Request) sizeToCheck(suggested string) int64 {
+	if r.ExpectSize <= 0 || r.ExpectName == "" || unnamed(suggested) {
+		return r.ExpectSize
+	}
+	if !namesMatch(r.ExpectName, suggested, false) {
+		return 0
+	}
+	return r.ExpectSize
 }
 
 // Result is a completed download, waiting in the tmp dir.
@@ -623,7 +656,7 @@ func (m *Manager) finish(d *download, s snapshot) (Result, error) {
 		_ = os.Remove(path)
 		return Result{}, fmt.Errorf("%w: %d bytes on disk, %d announced", ErrBadFile, st.Size(), s.total)
 	}
-	if want := d.req.ExpectSize; want > 0 && st.Size() != want {
+	if want := d.req.sizeToCheck(s.suggested); want > 0 && st.Size() != want {
 		m.forget(d, false)
 		_ = os.Remove(path)
 		return Result{}, fmt.Errorf("%w: %d bytes on disk, %d expected", ErrSizeMismatch, st.Size(), want)
@@ -750,8 +783,7 @@ func (m *Manager) onBegin(guid, rawURL, suggested string) {
 	match.guid = guid
 	match.suggested = suggested
 	match.state = stateBegun
-	if match.req.ExpectName != "" && !namesMatch(match.req.ExpectName, suggested, match.req.AnyExt) &&
-		(match.req.AltName == "" || !namesMatch(match.req.AltName, suggested, match.req.AltAnyExt)) {
+	if !match.req.acceptName(suggested) {
 		match.state = stateMismatch // the waiting fetch cancels it and fails
 	}
 	m.byGUID[guid] = match

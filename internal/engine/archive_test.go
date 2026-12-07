@@ -335,3 +335,31 @@ func TestLooseLibraryItemKeepsTheAnnouncedJpegName(t *testing.T) {
 		t.Error("announced name not kept")
 	}
 }
+
+// Google serves some photos in another format than their name (a png for a .jpg), and
+// Chrome calls a file "download" when it cannot keep the name the server gives.
+func TestPlainPhotoConvertedOrUnnamed(t *testing.T) {
+	dldir := t.TempDir()
+	k := ids(2)
+	src := newSource(day(k[0], 1), day(k[1], 2))
+	src.details[k[0]] = Details{FileName: "0b1c2d3e.jpg", Size: 10}
+	src.details[k[1]] = Details{FileName: "Capture d\u2019\u00e9cran 2024-01-01 \u00e0 12.00.00.png", Size: 20}
+	dl := newDL(t, dldir)
+	dl.suggested[dlURL(k[0])] = "0b1c2d3e.png"
+	dl.suggested[dlURL(k[1])] = "download"
+	sum, err := Run(context.Background(), quietCfg(dldir, src, dl))
+	if err != nil || sum.Downloaded != 2 || sum.Failed != 0 {
+		t.Fatalf("%+v %v", sum, err)
+	}
+	for _, r := range dl.requests {
+		if !r.AnyExt || !r.AllowUnnamed || r.ExpectSize == 0 {
+			t.Errorf("request %+v", r)
+		}
+	}
+	if !exists(filepath.Join(dldir, k[0], "0b1c2d3e.png")) {
+		t.Error("the announced format's name is not kept")
+	}
+	if !exists(filepath.Join(dldir, k[1], "Capture d\u2019\u00e9cran 2024-01-01 \u00e0 12.00.00.png")) {
+		t.Error("an unnamed download is not saved under the expected name")
+	}
+}

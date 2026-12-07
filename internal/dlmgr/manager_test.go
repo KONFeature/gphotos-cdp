@@ -380,6 +380,17 @@ func TestNameMismatchFailsAndCancels(t *testing.T) {
 		{Request{URL: urlB, ExpectName: "Photos.zip", AltName: "IMG_1.heic"}, "IMG_1.jpg", false},
 		{Request{URL: urlB, ExpectName: "Photos.zip", AltName: "IMG_1.heic", AltAnyExt: true}, "IMG_1.jpg", true},
 		{Request{URL: urlB, ExpectName: "Photos.zip", AltName: "IMG_1.heic", AltAnyExt: true}, "Photos.jpg", false},
+		// Chrome's "download" (no usable name): only with AllowUnnamed and a size, which then
+		// must match (the fake file holds 1 byte)
+		{Request{URL: urlB, ExpectName: "Capture d’écran.png", AllowUnnamed: true, ExpectSize: 1}, "download", true},
+		{Request{URL: urlB, ExpectName: "Capture d’écran.png", AllowUnnamed: true, ExpectSize: 2}, "download", false},
+		{Request{URL: urlB, ExpectName: "Capture d’écran.png", AllowUnnamed: true}, "download", false},
+		{Request{URL: urlB, ExpectName: "Capture d’écran.png", ExpectSize: 1}, "download", false},
+		// a converted file (another extension) is not held to the original's size; the
+		// same name is
+		{Request{URL: urlB, ExpectName: "x.jpg", AnyExt: true, ExpectSize: 5}, "x.png", true},
+		{Request{URL: urlB, ExpectName: "x.jpg", AnyExt: true, ExpectSize: 5}, "x.jpg", false},
+		{Request{URL: urlB, ExpectName: "x.jpg", AnyExt: true, ExpectSize: 1}, "x.jpg", true},
 	} {
 		out := run(c.req, c.got)
 		if (out.err == nil) != c.want {

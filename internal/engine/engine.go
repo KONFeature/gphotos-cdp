@@ -765,8 +765,15 @@ func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
 		case !t.IsEdited && !t.Loose:
 			// The details give the size of the original: exact for the original of
 			// an edited item, a plain photo and a video. The edited version's size
-			// is not known.
+			// is not known. A plain photo or video may come in another format than
+			// its name says (a png for a .jpg: the size is then not checked), or
+			// as a file Chrome can only call "download" (the size is the check).
+			// The original of an edited item stays strict: its name pairs it.
 			req.ExpectSize = it.Size
+			if !t.IsOriginal {
+				req.AnyExt = true
+				req.AllowUnnamed = it.Size > 0
+			}
 		}
 		res, err := e.cfg.Downloader.Fetch(ctx, req)
 		if err != nil {
