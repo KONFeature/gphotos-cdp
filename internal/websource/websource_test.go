@@ -25,6 +25,8 @@ type fakeTransport struct {
 	vrseuPayloads []string
 	albums        []any // rows of Z5xsfc
 	refuseShare   bool  // VrseUb in the share shape answers with an error code
+	refusePlain   bool  // snAcKc in the plain album shape answers with an error code
+	albumPayloads []string
 }
 
 func (f *fakeTransport) Session(context.Context) (gpweb.Session, error) {
@@ -87,6 +89,19 @@ func (f *fakeTransport) Post(_ context.Context, _, body string) (int, string, er
 				p[1] = "https://video-downloads.googleusercontent.com/" + key
 			}
 			payload = p
+		case gpweb.RPCAlbumItems:
+			var k []any
+			_ = json.Unmarshal([]byte(data), &k)
+			f.albumPayloads = append(f.albumPayloads, data)
+			if len(k) == 4 && f.refusePlain {
+				entries = append(entries, []any{"wrb.fr", rpc, nil, nil, nil, []any{5.0}, id})
+				continue
+			}
+			if k[1] == nil { // first page
+				payload = []any{nil, []any{listRow("AF1QipTESTscoped1", 1700000000000)}, "page2", []any{"hdr"}}
+			} else {
+				payload = []any{nil, []any{listRow("AF1QipTESTscoped2", 1600000000000)}, nil, []any{"hdr"}}
+			}
 		case gpweb.RPCVideoURL:
 			f.videoReq++
 			payload = []any{"https://video-downloads.googleusercontent.com/ADGPM2TEST"}
@@ -406,5 +421,34 @@ func TestLibraryHEICAndLivePhotosAreMarkedLikeThePageServesThem(t *testing.T) {
 	// the original of an edited item is not a conversion that was observed: strict
 	if g := got["AF1QipTESTEDITEDheic"]; len(g) != 2 || !g[0].Loose || g[1].Loose || !g[1].IsOriginal {
 		t.Errorf("edited heic: %+v", g)
+	}
+}
+
+func TestAlbumRefusedInThePlainShapeIsListedThroughItsShareLink(t *testing.T) {
+	f := &fakeTransport{albums: []any{shareAlbumRow("AF1QipTESTalbum1", "ShareKeyTEST0123456789")}, refusePlain: true}
+	s := newSource(f)
+	items, next, err := s.AlbumItems(context.Background(), "AF1QipTESTalbum1", "")
+	if err != nil || len(items) != 1 || next != "page2" {
+		t.Fatalf("page 1: %+v %q %v", items, next, err)
+	}
+	items, next, err = s.AlbumItems(context.Background(), "AF1QipTESTalbum1", next)
+	if err != nil || len(items) != 1 || next != "" {
+		t.Fatalf("page 2: %+v %q %v", items, next, err)
+	}
+	want := []string{
+		`["AF1QipTESTalbum1",null,null,null]`,
+		`["AF1QipTESTalbum1",null,null,"ShareKeyTEST0123456789",1]`,
+		`["AF1QipTESTalbum1","page2",null,"ShareKeyTEST0123456789",1]`,
+	}
+	if strings.Join(f.albumPayloads, " ") != strings.Join(want, " ") {
+		t.Errorf("payloads %v", f.albumPayloads)
+	}
+	// an album without a share key keeps the server's refusal
+	f2 := &fakeTransport{albums: []any{shareAlbumRow("AF1QipTESTother01", "ShareKeyTEST0123456789")}, refusePlain: true}
+	if _, _, err := newSource(f2).AlbumItems(context.Background(), "AF1QipTESTalbum1", ""); err == nil {
+		t.Error("refusal hidden")
+	}
+	if len(f2.albumPayloads) != 1 {
+		t.Errorf("payloads %v", f2.albumPayloads)
 	}
 }

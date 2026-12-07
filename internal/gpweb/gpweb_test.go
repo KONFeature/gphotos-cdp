@@ -417,6 +417,34 @@ func TestAlbumsAndAlbumItems(t *testing.T) {
 	}
 }
 
+func TestAlbumItemsShapesAllowlisted(t *testing.T) {
+	ok := [][]any{
+		{"AF1QipTESTalbum1", nil, nil, nil},
+		{"AF1QipTESTalbum1", "page2", nil, nil},
+		{"AF1QipTESTalbum1", nil, nil, "ShareKeyTEST0123456789", 1},
+		{"AF1QipTESTalbum1", "page2", nil, "ShareKeyTEST0123456789", 1},
+	}
+	bad := [][]any{
+		{"AF1QipTESTalbum1"},
+		{"AF1QipTESTalbum1", nil, nil, "ShareKeyTEST0123456789"},
+		{"AF1QipTESTalbum1", nil, nil, "ShareKeyTEST0123456789", 2},
+		{"AF1QipTESTalbum1", nil, "x", nil},
+		{"AF1QipTESTalbum1", 3, nil, nil},
+		{"not a key!", nil, nil, nil},
+		{"AF1QipTESTalbum1", nil, nil, nil, 1},
+	}
+	for _, d := range ok {
+		if err := checkAllowed(RPCAlbumItems, d); err != nil {
+			t.Errorf("%v refused: %v", d, err)
+		}
+	}
+	for _, d := range bad {
+		if err := checkAllowed(RPCAlbumItems, d); err == nil {
+			t.Errorf("%v allowed", d)
+		}
+	}
+}
+
 func TestBlockedStatusesStop(t *testing.T) {
 	for _, st := range []int{401, 403, 429} {
 		c, ft := newClient(t, func(rpc string, calls []callIn) string { return "" })

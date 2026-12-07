@@ -23,6 +23,8 @@ type Source struct {
 
 	mu     sync.Mutex
 	shares map[string]string // album key -> share key, filled from the album list on first need
+	// albums listed through their share link: the server refused the plain listing
+	viaShare map[string]bool
 }
 
 var _ engine.Source = (*Source)(nil)
@@ -338,8 +340,41 @@ func (s *Source) Albums(ctx context.Context) ([]engine.Album, error) {
 }
 
 // AlbumItems implements engine.Source.
+// Some albums shared with the account are refused in the plain shape (RPC error):
+// those are listed like the page's /share/ view does, with the album's share key.
 func (s *Source) AlbumItems(ctx context.Context, albumKey, cursor string) ([]engine.Item, string, error) {
-	items, next, err := s.C.AlbumItems(ctx, albumKey, cursor)
+	s.mu.Lock()
+	viaShare := s.viaShare[albumKey]
+	s.mu.Unlock()
+	var items []gpweb.Item
+	var next string
+	var err error
+	if !viaShare {
+		items, next, err = s.C.AlbumItems(ctx, albumKey, cursor)
+		var rpcErr *gpweb.ErrRPC
+		if errors.As(err, &rpcErr) && cursor == "" {
+			_, serr := s.shareKey(ctx, albumKey)
+			switch {
+			case serr == nil:
+				viaShare = true
+				s.mu.Lock()
+				if s.viaShare == nil {
+					s.viaShare = map[string]bool{}
+				}
+				s.viaShare[albumKey] = true
+				s.mu.Unlock()
+			case !errors.Is(serr, engine.ErrAlbumPhotoUnfetchable):
+				return nil, "", serr // the album list failed: sign-out, 429...
+			}
+		}
+	}
+	if viaShare {
+		share, serr := s.shareKey(ctx, albumKey)
+		if serr != nil {
+			return nil, "", serr
+		}
+		items, next, err = s.C.AlbumItemsInShare(ctx, albumKey, share, cursor)
+	}
 	if err != nil {
 		return nil, "", mapErr(err, true)
 	}

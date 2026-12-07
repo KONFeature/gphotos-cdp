@@ -37,7 +37,33 @@ func (e *ErrNotAllowed) Error() string {
 // safe with one specific shape.
 func checkAllowed(rpc string, data any) error {
 	switch rpc {
-	case RPCTimeline, RPCDetails, RPCAlbums, RPCAlbumItems:
+	case RPCTimeline, RPCDetails, RPCAlbums:
+		return nil
+	case RPCAlbumItems:
+		// [albumKey, pageId|null, null, null] (an album) or [albumKey, pageId|null, null,
+		// shareKey, 1] (a shared album through its share link, as the page's /share/ view)
+		var got []any
+		if err := roundTrip(data, &got); err != nil || (len(got) != 4 && len(got) != 5) {
+			return &ErrNotAllowed{rpc, "payload must be [albumKey,pageId|null,null,null] or [albumKey,pageId|null,null,shareKey,1]"}
+		}
+		if k, ok := got[0].(string); !ok || !mediaKeyRE.MatchString(k) {
+			return &ErrNotAllowed{rpc, "payload[0] must be an album key"}
+		}
+		if _, ok := got[1].(string); got[1] != nil && !ok {
+			return &ErrNotAllowed{rpc, "payload[1] must be a page id or null"}
+		}
+		if got[2] != nil {
+			return &ErrNotAllowed{rpc, "payload[2] must be null"}
+		}
+		if len(got) == 4 {
+			if got[3] != nil {
+				return &ErrNotAllowed{rpc, "payload[3] must be null in the album shape"}
+			}
+			return nil
+		}
+		if k, ok := got[3].(string); !ok || !mediaKeyRE.MatchString(k) || !reflect.DeepEqual(got[4], 1.0) {
+			return &ErrNotAllowed{rpc, "the share shape is [albumKey,pageId|null,null,shareKey,1]"}
+		}
 		return nil
 	case RPCItemInfo:
 		// exactly the three shapes the page sends: [key,null,null,1] (library),

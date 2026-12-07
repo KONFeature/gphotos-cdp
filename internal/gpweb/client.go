@@ -432,6 +432,25 @@ func (c *Client) AlbumItems(ctx context.Context, albumKey, pageID string) ([]Ite
 	return parseAlbumItems(r.Payload)
 }
 
+// AlbumItemsInShare is AlbumItems for a shared album opened through its share link:
+// the page's /share/<albumKey>?key=<shareKey> view sends [albumKey, null, null, shareKey, 1]
+// (later pages carry the page id at [1], as in the plain shape). The server refuses the
+// plain shape for some albums shared with the account.
+func (c *Client) AlbumItemsInShare(ctx context.Context, albumKey, shareKey, pageID string) ([]Item, string, error) {
+	if albumKey == "" || shareKey == "" {
+		return nil, "", errors.New("gpweb: AlbumItemsInShare needs an album key and a share key")
+	}
+	var pid any
+	if pageID != "" {
+		pid = pageID
+	}
+	r, err := c.one(ctx, RPCAlbumItems, []any{albumKey, pid, nil, shareKey, 1})
+	if err != nil {
+		return nil, "", err
+	}
+	return parseAlbumItems(r.Payload)
+}
+
 func chunks(s []string, n int) [][]string {
 	if n < 1 {
 		n = 1
