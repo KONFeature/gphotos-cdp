@@ -363,3 +363,22 @@ func TestPlainPhotoConvertedOrUnnamed(t *testing.T) {
 		t.Error("an unnamed download is not saved under the expected name")
 	}
 }
+
+func TestNoSizeTargetKeepsTheExactNameButNotTheSize(t *testing.T) {
+	dldir := t.TempDir()
+	k := ids(1)
+	it := day(k[0], 1)
+	it.Size = 123456 // the details' size, which the served file does not have
+	src := newSource(it)
+	u := dlURL(k[0])
+	src.targets = func(Item) []Target { return []Target{{URL: u, FileName: "a.jpg", NoSize: true}} }
+	dl := newDL(t, dldir)
+	dl.suggested[u] = "a.jpg"
+	sum, err := Run(context.Background(), quietCfg(dldir, src, dl))
+	if err != nil || sum.Downloaded != 1 {
+		t.Fatalf("%+v %v", sum, err)
+	}
+	if r := dl.requests[0]; r.ExpectSize != 0 || r.ExpectName != "a.jpg" || r.AllowUnnamed {
+		t.Errorf("request %+v", r)
+	}
+}

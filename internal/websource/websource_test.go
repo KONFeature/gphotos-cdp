@@ -328,7 +328,7 @@ func TestAlbumOnlyPhotoIsResolvedWithTheShareLinkShape(t *testing.T) {
 		t.Fatal(err)
 	}
 	plain, heic, zipped := got["AF1QipTESTplain01"][0], got["AF1QipTESTheic001"][0], got["AF1QipTESTZIPlive"][0]
-	if plain.URL != "https://lh3.googleusercontent.com/pw/AF1QipTESTplain01=s0-d-ip?authuser=0" || plain.Loose || plain.IsArchive {
+	if plain.URL != "https://lh3.googleusercontent.com/pw/AF1QipTESTplain01=s0-d-ip?authuser=0" || plain.Loose || plain.IsArchive || !plain.NoSize {
 		t.Errorf("plain jpeg: %+v", plain)
 	}
 	if !heic.Loose || heic.IsArchive || !strings.HasSuffix(heic.URL, "authuser=0") {

@@ -240,7 +240,7 @@ const archiveHost = "video-downloads.googleusercontent.com"
 // shareTarget is the download of a photo of a shared album, as the page starts it: the URL
 // of the share-link lookup with authuser=0.
 func shareTarget(it engine.Item, in gpweb.Info) engine.Target {
-	return classify(engine.Target{URL: withAuthUser(in.DownloadURL), FileName: it.FileName})
+	return classify(engine.Target{URL: withAuthUser(in.DownloadURL), FileName: it.FileName, NoSize: true})
 }
 
 // classify marks what Google does to the file of a photo, as observed through the page's
