@@ -769,7 +769,9 @@ func (e *engine) processItem(ctx context.Context, j job) (int64, error) {
 			// its name says (a png for a .jpg: the size is then not checked), or
 			// as a file Chrome can only call "download" (the size is the check).
 			// The original of an edited item stays strict: its name pairs it.
-			if !t.NoSize {
+			if t.NoSize {
+				req.NeedTotal = true
+			} else {
 				req.ExpectSize = it.Size
 			}
 			if !t.IsOriginal {

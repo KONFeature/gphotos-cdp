@@ -378,7 +378,7 @@ func TestNoSizeTargetKeepsTheExactNameButNotTheSize(t *testing.T) {
 	if err != nil || sum.Downloaded != 1 {
 		t.Fatalf("%+v %v", sum, err)
 	}
-	if r := dl.requests[0]; r.ExpectSize != 0 || r.ExpectName != "a.jpg" || r.AllowUnnamed {
+	if r := dl.requests[0]; r.ExpectSize != 0 || r.ExpectName != "a.jpg" || r.AllowUnnamed || !r.NeedTotal {
 		t.Errorf("request %+v", r)
 	}
 }

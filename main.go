@@ -481,8 +481,12 @@ func domStopError(err error) error {
 }
 
 // splitAlbumFlag turns -album (an id, or "<type>/<id>" as in the album's URL, maybe
-// with "u/<n>/" before it) and -albumtype into the album's URL path and its bare id.
+// with "u/<n>/" before it, the query and fragment dropped) and -albumtype into the
+// album's URL path and its bare id.
 func splitAlbumFlag(flag, albumType string) (path, id string) {
+	if i := strings.IndexAny(flag, "?#"); i != -1 {
+		flag = flag[:i] // pasted from the address bar: ?key=..., #...
+	}
 	flag = strings.Trim(flag, "/")
 	i := strings.LastIndex(flag, "/")
 	if i == -1 {

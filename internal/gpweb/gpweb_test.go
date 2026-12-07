@@ -432,6 +432,9 @@ func TestAlbumItemsShapesAllowlisted(t *testing.T) {
 		{"AF1QipTESTalbum1", 3, nil, nil},
 		{"not a key!", nil, nil, nil},
 		{"AF1QipTESTalbum1", nil, nil, nil, 1},
+		{"AF1QipTESTalbum1", nil, nil, "bad key!", 1},
+		{"AF1QipTESTalbum1", nil, nil, 7.0, 1},
+		{"AF1QipTESTalbum1", nil, nil, nil, 0},
 	}
 	for _, d := range ok {
 		if err := checkAllowed(RPCAlbumItems, d); err != nil {

@@ -391,6 +391,8 @@ func TestNameMismatchFailsAndCancels(t *testing.T) {
 		{Request{URL: urlB, ExpectName: "x.jpg", AnyExt: true, ExpectSize: 5}, "x.png", true},
 		{Request{URL: urlB, ExpectName: "x.jpg", AnyExt: true, ExpectSize: 5}, "x.jpg", false},
 		{Request{URL: urlB, ExpectName: "x.jpg", AnyExt: true, ExpectSize: 1}, "x.jpg", true},
+		// the extension's case is not a conversion: the size is checked
+		{Request{URL: urlB, ExpectName: "x.JPG", AnyExt: true, ExpectSize: 5}, "x.jpg", false},
 	} {
 		out := run(c.req, c.got)
 		if (out.err == nil) != c.want {
@@ -955,5 +957,27 @@ func TestParentlessIframeIsNotTheMainFrame(t *testing.T) {
 	u.w.handle(&page.EventFrameNavigated{Frame: &cdp.Frame{ID: "top", URL: "https://photos.google.com/"}})
 	if !u.w.isMain("top") || u.w.isMain("other") {
 		t.Fatal("first parentless frame not taken as main when the target id is unknown")
+	}
+}
+
+func TestNeedTotalRefusesAFileWithNoAnnouncedLength(t *testing.T) {
+	f := newFake(t, Config{})
+	ch := fetchReq(f, context.Background(), Request{URL: urlA, ExpectName: "a.jpg", NeedTotal: true})
+	waitFor(t, "trigger", func() bool { return f.triggeredCount() == 1 })
+	f.begin("g1", urlA, "a.jpg")
+	f.write("g1", "four")
+	f.progress("g1", browser.DownloadProgressStateCompleted, 4, 0)
+	if out := <-ch; !errors.Is(out.err, ErrBadFile) {
+		t.Fatalf("got %+v", out)
+	}
+	if len(f.tmpFiles()) != 0 {
+		t.Errorf("file left behind: %v", f.tmpFiles())
+	}
+	ch = fetchReq(f, context.Background(), Request{URL: urlA, ExpectName: "a.jpg", NeedTotal: true})
+	waitFor(t, "trigger", func() bool { return f.triggeredCount() == 2 })
+	f.begin("g2", urlA, "a.jpg")
+	f.complete("g2", "five!")
+	if out := <-ch; out.err != nil || out.res.Bytes != 5 {
+		t.Fatalf("%+v", out)
 	}
 }

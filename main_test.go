@@ -274,6 +274,8 @@ func TestSplitAlbumFlag(t *testing.T) {
 		{"album/AF1QipTESTalbum1", "album", "/album/AF1QipTESTalbum1", "AF1QipTESTalbum1"},
 		{"u/1/share/AF1QipTESTalbum1", "album", "/u/1/share/AF1QipTESTalbum1", "AF1QipTESTalbum1"},
 		{"/share/AF1QipTESTalbum1/", "album", "/share/AF1QipTESTalbum1", "AF1QipTESTalbum1"},
+		{"u/1/share/AF1QipTESTalbum1?hl=fr&key=ShareKeyTEST", "album", "/u/1/share/AF1QipTESTalbum1", "AF1QipTESTalbum1"},
+		{"share/AF1QipTESTalbum1/#top", "album", "/share/AF1QipTESTalbum1", "AF1QipTESTalbum1"},
 	} {
 		path, id := splitAlbumFlag(c.flag, c.typ)
 		if path != c.path || id != c.id {

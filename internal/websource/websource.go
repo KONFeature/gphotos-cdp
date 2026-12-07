@@ -350,10 +350,14 @@ func (s *Source) AlbumItems(ctx context.Context, albumKey, cursor string) ([]eng
 	if !viaShare {
 		items, next, err = s.C.AlbumItems(ctx, albumKey, cursor)
 		var rpcErr *gpweb.ErrRPC
+		// Decided on the first page, for the rest of the run: the engine walks an
+		// album from its first page, and a later refusal is an error like any other.
 		if errors.As(err, &rpcErr) && cursor == "" {
-			_, serr := s.shareKey(ctx, albumKey)
-			switch {
-			case serr == nil:
+			share, serr := s.shareKey(ctx, albumKey)
+			if serr != nil {
+				return nil, "", serr // the album list failed: sign-out, 429...
+			}
+			if share != "" { // a joined album has none: the server's refusal stands
 				viaShare = true
 				s.mu.Lock()
 				if s.viaShare == nil {
@@ -361,8 +365,6 @@ func (s *Source) AlbumItems(ctx context.Context, albumKey, cursor string) ([]eng
 				}
 				s.viaShare[albumKey] = true
 				s.mu.Unlock()
-			case !errors.Is(serr, engine.ErrAlbumPhotoUnfetchable):
-				return nil, "", serr // the album list failed: sign-out, 429...
 			}
 		}
 	}

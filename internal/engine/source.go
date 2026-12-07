@@ -103,8 +103,8 @@ type Target struct {
 	// and the size is not.
 	Loose bool
 	// NoSize: the size in the details is not the size of what is served, so it is not
-	// checked (Chrome's own check of the bytes received against the announced length
-	// stays). Photos of other people's albums are served 257 bytes smaller than the
+	// checked; the server must announce the length instead (Chrome checks the bytes
+	// received against it). Photos of other people's albums are served 257 bytes smaller than the
 	// details say (observed on a joined album).
 	NoSize bool
 	// Resolve, when URL is empty, returns the URL at the last moment: the

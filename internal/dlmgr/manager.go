@@ -126,6 +126,10 @@ type Request struct {
 	// AllowUnnamed accepts a download Chrome announces as "download" (the response
 	// named no file it could use), only with ExpectSize set: the size is then the check.
 	AllowUnnamed bool
+	// NeedTotal: the server must announce the file's length (Chrome then checks the
+	// bytes received against it). For a file whose exact size is not known, so that a
+	// short file is never published.
+	NeedTotal bool
 }
 
 // unnamed is the name Chrome announces when the response gives none it can use.
@@ -150,7 +154,8 @@ func (r Request) sizeToCheck(suggested string) int64 {
 	if r.ExpectSize <= 0 || r.ExpectName == "" || unnamed(suggested) {
 		return r.ExpectSize
 	}
-	if !namesMatch(r.ExpectName, suggested, false) {
+	// the same name, the extension's case aside (IMG_1.JPG announced as IMG_1.jpg)
+	if !namesMatch(r.ExpectName, suggested, true) || !strings.EqualFold(filepath.Ext(r.ExpectName), filepath.Ext(suggested)) {
 		return 0
 	}
 	return r.ExpectSize
@@ -655,6 +660,11 @@ func (m *Manager) finish(d *download, s snapshot) (Result, error) {
 		m.forget(d, false)
 		_ = os.Remove(path)
 		return Result{}, fmt.Errorf("%w: %d bytes on disk, %d announced", ErrBadFile, st.Size(), s.total)
+	}
+	if d.req.NeedTotal && s.total <= 0 {
+		m.forget(d, false)
+		_ = os.Remove(path)
+		return Result{}, fmt.Errorf("%w: no length announced, %d bytes on disk", ErrBadFile, st.Size())
 	}
 	if want := d.req.sizeToCheck(s.suggested); want > 0 && st.Size() != want {
 		m.forget(d, false)

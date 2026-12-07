@@ -452,10 +452,14 @@ func TestAlbumRefusedInThePlainShapeIsListedThroughItsShareLink(t *testing.T) {
 	}
 	// an album without a share key keeps the server's refusal
 	f2 := &fakeTransport{albums: []any{shareAlbumRow("AF1QipTESTother01", "ShareKeyTEST0123456789")}, refusePlain: true}
-	if _, _, err := newSource(f2).AlbumItems(context.Background(), "AF1QipTESTalbum1", ""); err == nil {
-		t.Error("refusal hidden")
+	s2 := newSource(f2)
+	for range 2 { // and the share shape is not remembered for it
+		var rpcErr *gpweb.ErrRPC
+		if _, _, err := s2.AlbumItems(context.Background(), "AF1QipTESTalbum1", ""); !errors.As(err, &rpcErr) {
+			t.Errorf("refusal hidden: %v", err)
+		}
 	}
-	if len(f2.albumPayloads) != 1 {
+	if len(f2.albumPayloads) != 2 || strings.Contains(strings.Join(f2.albumPayloads, " "), "ShareKey") {
 		t.Errorf("payloads %v", f2.albumPayloads)
 	}
 }

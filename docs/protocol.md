@@ -86,7 +86,7 @@ during the named read-only UI action.
 | `fDcn4b` | Item details (file name, size, camera, caption) | `[key]` | Page sends it on photo open / info panel |
 | `VrseUb` | Item info: download URLs, edit state, archived | exactly `[key, null, null, 1]`, or inside an album `[key, albumKey, null, 1, null, null, null, [1]]`, or for a shared album opened through its link `[key, null, shareKey, null, albumKey, null, null, [1]]` | Page sends it on photo open (the shape depends on the view: `/photo/`, `/album/<key>/photo/` or `/share/<albumKey>/photo/<key>?key=<shareKey>`) |
 | `Z5xsfc` | List albums (own and shared by link) | `[pageId\|null,null,null,null,1,null,null,100,[2],5]` | Page sends it on the Albums page |
-| `snAcKc` | Album items, paged | `[albumKey, pageId\|null, null, null]` | Page sends it when an album is opened |
+| `snAcKc` | Album items, paged | exactly `[albumKey, pageId\|null, null, null]`, or, only when that is refused and the album list gives the album a share key, `[albumKey, pageId\|null, null, shareKey, 1]` | Page sends it when an album is opened (its `/share/` view adds the share key and a trailing number; the page's `[albumKey,null,null,null,0]` for joined albums is not on the allowlist: the 4-slot shape lists them) |
 | `pLFTfd` | Download URL of a video | exactly `[["<key>"]]` | The page sends it on every video Download click (the stock engine already causes it); returns only a URL |
 | `EzkLib` | List by upload date | exactly `["", [[4,"ra",0,0]], pageId\|null]` | Public clients name it a list; the same id also serves search/favourites, so only this payload is accepted |
 | `EWgK9e` | Bulk file name/size per public clients | unknown shape | Not on the allowlist: every payload tried returned an error, `fDcn4b` replaces it |
@@ -225,3 +225,5 @@ the page lists the album with `snAcKc` `[albumKey,null,null,null,0]`, and on ope
 `VMNXxc` `[[key],[albumKey]]` and `VrseUb` `[key,null,null,null,albumKey,null,null,[1]]`: the share-link shape with a **null** share key slot.
 The answer has the share layout (`[0][0]` key, `[1]` download URL); Shift+D downloads it from `photos.fife.usercontent.google.com/pw/<token>=s0-d-I?authuser=0`
 (the name of the photo, a jpeg). No share key exists anywhere in the page's requests.
+The served file was 257 bytes smaller than the `fDcn4b` size, so the engine does not check the size of album-only
+photos; it requires the server to announce the file's length instead, which Chrome checks the bytes received against.
