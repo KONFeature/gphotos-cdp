@@ -91,7 +91,31 @@ func fallbackCheck(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("the browser tab cannot be read: %w", err)
 	}
-	return gperr.ClassifyPage(st[0], st[1])
+	if err := gperr.ClassifyPage(st[0], st[1]); err != nil {
+		return err
+	}
+	return pageLoaded(st[0])
+}
+
+// pageLoaded refuses the fallback when the tab is not on Google Photos, Chrome's
+// network error page (chrome-error://) included: the DOM engine needs the same page,
+// and a run started while the internet is down would otherwise blame the api.
+func pageLoaded(loc string) error {
+	if !strings.HasPrefix(loc, gphotosUrl+"/") && loc != gphotosUrl {
+		return fmt.Errorf("the Google Photos page did not load (network down?): the tab is on %q", truncateURL(loc))
+	}
+	return nil
+}
+
+// truncateURL keeps the scheme, host and path of a URL for a log line.
+func truncateURL(u string) string {
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		u = u[:i]
+	}
+	if len(u) > 80 {
+		u = u[:80]
+	}
+	return u
 }
 
 // pageChecker is the part of gpwebcdp.PageFetch that confirmStop uses.

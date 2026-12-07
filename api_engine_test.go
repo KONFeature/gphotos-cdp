@@ -258,3 +258,19 @@ func TestConfirmStop(t *testing.T) {
 		t.Errorf("an unrelated read error is no confirmation: %v", err)
 	}
 }
+
+func TestNoFallbackWhenThePageDidNotLoad(t *testing.T) {
+	for loc, ok := range map[string]bool{
+		"https://photos.google.com/":                     true,
+		"https://photos.google.com/u/0/photos?pli=1":     true,
+		"https://photos.google.com":                      true,
+		"chrome-error://chromewebdata/":                  false,
+		"about:blank":                                    false,
+		"https://photos.google.com.example.org/":         false,
+		"https://www.google.com/photos/about/?hl=fr#top": false,
+	} {
+		if err := pageLoaded(loc); (err == nil) != ok {
+			t.Errorf("%s: %v", loc, err)
+		}
+	}
+}
